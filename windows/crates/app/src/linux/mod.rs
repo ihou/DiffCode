@@ -59,6 +59,13 @@ fn system_dark() -> bool {
     std::env::var("GTK_THEME").is_ok_and(|theme| theme.to_ascii_lowercase().contains("dark"))
 }
 
+/// Whether the GTK display is X11 rather than Wayland.
+fn is_x11() -> bool {
+    gdk::Display::default()
+        .map(|display| display.type_().name() == "GdkX11Display")
+        .unwrap_or(false)
+}
+
 pub fn run(program: Box<dyn Program>) {
     if gtk::init().is_err() {
         eprintln!("DiffCode needs a display (X11 or Wayland).");
@@ -67,17 +74,21 @@ pub fn run(program: Box<dyn Program>) {
     let backend = Rc::new(LinuxBackend::new());
     let area = gtk::DrawingArea::new();
     area.set_can_focus(true);
-    area.add_events(
-        gdk::EventMask::BUTTON_PRESS_MASK
-            | gdk::EventMask::BUTTON_RELEASE_MASK
-            | gdk::EventMask::POINTER_MOTION_MASK
-            | gdk::EventMask::SCROLL_MASK
-            | gdk::EventMask::SMOOTH_SCROLL_MASK
-            | gdk::EventMask::KEY_PRESS_MASK
-            | gdk::EventMask::ENTER_NOTIFY_MASK
-            | gdk::EventMask::LEAVE_NOTIFY_MASK
-            | gdk::EventMask::FOCUS_CHANGE_MASK,
-    );
+    let mut events = gdk::EventMask::BUTTON_PRESS_MASK
+        | gdk::EventMask::BUTTON_RELEASE_MASK
+        | gdk::EventMask::POINTER_MOTION_MASK
+        | gdk::EventMask::KEY_PRESS_MASK
+        | gdk::EventMask::ENTER_NOTIFY_MASK
+        | gdk::EventMask::LEAVE_NOTIFY_MASK
+        | gdk::EventMask::FOCUS_CHANGE_MASK;
+    // X11 sends a wheel notch as GDK_SCROLL_UP/DOWN, while Wayland sends one smooth unit per notch. Requesting
+    // both masks makes Wayland deliver the same notch twice, once discrete and once smooth.
+    if is_x11() {
+        events |= gdk::EventMask::SCROLL_MASK;
+    } else {
+        events |= gdk::EventMask::SMOOTH_SCROLL_MASK;
+    }
+    area.add_events(events);
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("DiffCode");
     window.add(&area);
@@ -98,6 +109,7 @@ pub fn run(program: Box<dyn Program>) {
         clipboard: LinuxClipboard,
     };
     let queue = EventQueue::default();
+    let wheel_rest = Rc::new(Cell::new(Point::new(0.0, 0.0)));
     let dark = Rc::new(Cell::new(system_dark()));
     let ime_enabled = Rc::new(Cell::new(false));
     let im_context = gtk::IMMulticontext::new();
@@ -129,7 +141,7 @@ pub fn run(program: Box<dyn Program>) {
         window.set_default_size(1280, 820);
     }
 
-    connect_input(&area, &window, &im_context, &queue, &ime_enabled, &shell);
+    connect_input(&area, &window, &im_context, &queue, &ime_enabled, &shell, &wheel_rest);
     connect_draw(&area, &shell);
     setup_drop(&area, &queue);
     setup_ime(&im_context, &queue, &area);
@@ -220,6 +232,7 @@ fn connect_input(
     queue: &EventQueue,
     ime_enabled: &Rc<Cell<bool>>,
     shell: &Rc<RefCell<Shell>>,
+    wheel_rest: &Rc<Cell<Point>>,
 ) {
     {
         let queue = queue.clone();
@@ -309,8 +322,9 @@ fn connect_input(
     {
         let queue = queue.clone();
         let target = area.clone();
+        let wheel_rest = wheel_rest.clone();
         area.connect_scroll_event(move |_, event| {
-            wheel(&queue, &target, event);
+            wheel(&queue, &target, event, &wheel_rest);
             glib::Propagation::Stop
         });
     }
@@ -614,23 +628,47 @@ fn modifiers(state: gdk::ModifierType) -> Modifiers {
     }
 }
 
-fn wheel(queue: &EventQueue, area: &gtk::DrawingArea, event: &gdk::EventScroll) {
+/// One wheel notch, as on Windows: three 19 DIP lines.
+const WHEEL_STEP: f32 = 57.0;
+
+fn wheel(queue: &EventQueue, area: &gtk::DrawingArea, event: &gdk::EventScroll, rest: &Cell<Point>) {
     let (x, y) = event.position();
-    let (dx, dy) = event.delta();
-    // A wheel notch is 57 DIPs, the same distance as on Windows. Touchpads report smooth
-    // deltas in DIPs already, so those must not be multiplied again.
-    let smooth = event.direction() == gdk::ScrollDirection::Smooth;
-    let step = if smooth { 1.0 } else { 57.0 };
-    let (horizontal, delta) = match event.direction() {
-        gdk::ScrollDirection::Up => (false, 1.0),
-        gdk::ScrollDirection::Down => (false, -1.0),
-        gdk::ScrollDirection::Left => (true, -1.0),
-        gdk::ScrollDirection::Right => (true, 1.0),
-        _ if dx != 0.0 => (true, dx),
-        _ => (false, -dy),
-    };
     let mods = modifiers(event.state());
-    let delta = wheel_delta(horizontal, mods.shift, delta, step);
+    let delta = match event.direction() {
+        // Wayland reports smooth scrolls: one unit is one wheel line / notch, and a touchpad leaves fractions
+        // between events. Accumulate them so a notch becomes the same 57 DIPs as the Windows backend.
+        gdk::ScrollDirection::Smooth => {
+            if event.is_stop() {
+                rest.set(Point::new(0.0, 0.0));
+                return;
+            }
+            let (dx, dy) = event.delta();
+            let mut acc = rest.get();
+            let delta = smooth_wheel(&mut acc, dx, dy, mods.shift);
+            rest.set(acc);
+            delta
+        }
+        gdk::ScrollDirection::Up => {
+            rest.set(Point::new(0.0, 0.0));
+            wheel_delta(false, mods.shift, 1.0, WHEEL_STEP as f64)
+        }
+        gdk::ScrollDirection::Down => {
+            rest.set(Point::new(0.0, 0.0));
+            wheel_delta(false, mods.shift, -1.0, WHEEL_STEP as f64)
+        }
+        gdk::ScrollDirection::Left => {
+            rest.set(Point::new(0.0, 0.0));
+            wheel_delta(true, mods.shift, -1.0, WHEEL_STEP as f64)
+        }
+        gdk::ScrollDirection::Right => {
+            rest.set(Point::new(0.0, 0.0));
+            wheel_delta(true, mods.shift, 1.0, WHEEL_STEP as f64)
+        }
+        _ => return,
+    };
+    if delta == Point::new(0.0, 0.0) {
+        return;
+    }
     queue.push(
         Event::Wheel {
             pos: Point::new(x as f32, y as f32),
@@ -639,6 +677,22 @@ fn wheel(queue: &EventQueue, area: &gtk::DrawingArea, event: &gdk::EventScroll) 
         },
         area,
     );
+}
+
+/// Converts Wayland's smooth scroll units into whole wheel notches, keeping the fraction for the next event.
+fn smooth_wheel(rest: &mut Point, dx: f64, dy: f64, shift: bool) -> Point {
+    rest.x += dx as f32;
+    rest.y += dy as f32;
+    let x = rest.x.trunc();
+    let y = rest.y.trunc();
+    rest.x -= x;
+    rest.y -= y;
+    let mut delta = Point::new(x * WHEEL_STEP, y * WHEEL_STEP);
+    // Shift turns a vertical wheel into horizontal scrolling, as on Windows.
+    if shift && delta.x == 0.0 {
+        delta = Point::new(delta.y, 0.0);
+    }
+    delta
 }
 
 const FKEYS: [gdk::keys::Key; 12] = [
@@ -895,6 +949,23 @@ mod tests {
         assert_eq!(wheel_delta(false, false, 1.0, 57.0), Point::new(0.0, -57.0));
         assert_eq!(wheel_delta(false, true, 1.0, 57.0), Point::new(-57.0, 0.0));
         assert_eq!(wheel_delta(true, false, 1.0, 57.0), Point::new(57.0, 0.0));
+    }
+
+    #[test]
+    fn smooth_wheel_accumulates_whole_notches() {
+        let mut rest = Point::default();
+        assert_eq!(smooth_wheel(&mut rest, 0.0, 0.4, false), Point::default());
+        assert_eq!(smooth_wheel(&mut rest, 0.0, 0.7, false), Point::new(0.0, 57.0));
+        assert!((rest.y - 0.1).abs() < 1e-6);
+        assert_eq!(smooth_wheel(&mut rest, 0.0, -1.2, false), Point::new(0.0, -57.0));
+        assert!((rest.y + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smooth_shift_wheel_moves_horizontally() {
+        let mut rest = Point::default();
+        assert_eq!(smooth_wheel(&mut rest, 0.0, 1.0, true), Point::new(57.0, 0.0));
+        assert_eq!(smooth_wheel(&mut rest, 0.0, -1.0, true), Point::new(-57.0, 0.0));
     }
 
     #[test]
