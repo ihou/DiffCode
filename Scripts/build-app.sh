@@ -92,6 +92,12 @@ while IFS= read -r rpath; do
     esac
 # (A universal binary lists each path once per architecture; one delete removes it from all of them.)
 done < <(otool -l "$APP/Contents/MacOS/$NAME" | awk '/LC_RPATH/ { getline; getline; print $2 }' | sort -u)
+# SwiftPM's build system records the deployment target as the SDK the binary was built with. AppKit goes by that
+# SDK version to decide which design the app gets, so a binary marked "SDK 14.0" is shown with the old look (no Liquid
+# Glass title bar, buttons or controls) on every macOS. Record the SDK it was really built with.
+SDK_BUILT_WITH="$(xcrun --sdk macosx --show-sdk-version)"
+vtool -set-build-version macos 14.0 "$SDK_BUILT_WITH" -replace \
+    -output "$APP/Contents/MacOS/$NAME" "$APP/Contents/MacOS/$NAME"
 # Symbols stay beside the app, not in it: the dSYM turns crash reports back into function names, and the stripped
 # binary is about half the size (7.3 → 3.4 MB on arm64). STRIP=0 keeps them in, e.g. to profile a local build.
 DSYM="$OUTPUT_DIR/$NAME.app.dSYM"
@@ -223,6 +229,10 @@ fi
 codesign "${APP_SIGN_ARGS[@]}" "$APP"
 [ -n "$ENTITLEMENTS" ] && rm -f "$EXPANDED"
 codesign --verify --deep --strict "$APP"
+# The app is deleted and made again at the same path on every build, and Finder and the Dock keep showing whatever
+# Launch Services cached for that path, often a blank icon. Re-registering it makes them read the new one.
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+[ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$APP" || true
 
 echo "Built $APP ($EDITION, $VERSION ($BUILD), $(du -sh "$APP" | cut -f1))"
 

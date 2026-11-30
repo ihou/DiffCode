@@ -246,7 +246,7 @@ private struct ViewerHeader: View {
 
     /// Leave room for the traffic lights when this header is the leftmost thing in the window.
     private var leadingInset: CGFloat {
-        (!store.sidebarVisible && !store.listVisible && !store.isFullScreen) ? 84 : 14
+        (!store.sidebarVisible && !store.listVisible) ? 84 : 14
     }
 
     private func differenceLabel(_ viewer: ViewerModel) -> String {

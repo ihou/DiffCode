@@ -31,7 +31,7 @@ struct ProjectPanel: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // With the sidebar hidden this row is under the window's traffic lights.
-        .padding(.leading, store.sidebarVisible || store.isFullScreen ? 8 : 78)
+        .padding(.leading, store.sidebarVisible ? 8 : 78)
         .padding(.trailing, 8)
         .frame(height: store.titlebarHeight)
         .clipped()

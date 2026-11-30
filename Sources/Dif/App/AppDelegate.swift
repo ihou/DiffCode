@@ -234,6 +234,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.visibilityChanged()
     }
 
+    /// Keeps the title bar, and the window's own traffic lights in it, on screen in full screen.
+    private var fullScreenTitlebar: NSTitlebarAccessoryViewController?
+
+    // In full screen AppKit moves the title bar and toolbar into a separate toolbar window. Our empty toolbar (only
+    // there to centre the traffic lights on the headers) would sit over the top of the content as an opaque strip,
+    // hiding the header row, so it comes off for full screen. In its place goes an empty accessory with a minimum
+    // full-screen height, which keeps the transparent title bar pinned instead of sliding away: the system's own
+    // traffic lights stay visible over our headers, as in the window.
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        window.toolbar = nil
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.view = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        accessory.layoutAttribute = .bottom
+        accessory.fullScreenMinHeight = 1
+        window.addTitlebarAccessoryViewController(accessory)
+        fullScreenTitlebar = accessory
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if let accessory = fullScreenTitlebar, let index = window.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
+        fullScreenTitlebar = nil
+        guard window.toolbar == nil else { return }
+        let toolbar = NSToolbar(identifier: "main")
+        toolbar.showsBaselineSeparator = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) { store.isFullScreen = true }
     func windowDidExitFullScreen(_ notification: Notification) { store.isFullScreen = false }
 
