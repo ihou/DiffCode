@@ -439,6 +439,7 @@ enum DebugHooks {
             }
             RunLoop.main.add(timer, forMode: .common)
         case "hidelist": store.toggleMaximizeViewer()
+        case "wrap": if store.settings.wrapLines != (argument != "off") { store.viewer.toggleWrap() }
         // Git graph
         case "graph": store.toggleGitGraph()
         case "graphscope":

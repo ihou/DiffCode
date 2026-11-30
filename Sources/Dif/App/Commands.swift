@@ -123,6 +123,7 @@ extension AppStore {
                        group: .view, key: "v", modifiers: [.command, .option], separatorBefore: true) { viewer.toggleUnified() },
             AppCommand(id: "view.whitespace", title: L("Ignore Whitespace", "忽略空白差异"), symbol: "space", group: .view,
                        key: "w", modifiers: [.command, .option]) { viewer.toggleWhitespace() },
+            AppCommand(id: "view.wrap", title: L("Soft-Wrap Lines", "自动换行"), symbol: "arrow.turn.down.left", group: .view) { viewer.toggleWrap() },
             AppCommand(id: "view.flat", title: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), symbol: "list.bullet", group: .view) { [weak self] in
                 guard let self else { return }
                 self.settings.flatList.toggle()

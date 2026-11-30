@@ -255,12 +255,29 @@ final class CodeCanvasView: NSView {
         didSet {
             guard codeFont != oldValue else { return }
             invalidateTextCaches()
+            wrapStore.reset()
+            wrapStale = true
             container?.updateDocumentSize()
             invalidate(.everything)
         }
     }
 
     private(set) var theme: CanvasTheme = .dark
+
+    /// Long lines break into as many rows as they need to fit the pane, and nothing scrolls sideways.
+    var wrapsLines = false {
+        didSet {
+            guard wrapsLines != oldValue else { return }
+            wrapStore.reset()
+            wrapStale = true
+            panes.forEach { $0.dropTiles() }
+            container?.updateDocumentSize()
+            invalidate(.everything)
+        }
+    }
+    private let wrapStore = WrapLayout()
+    /// Something the wrapping depends on may have changed (size, mode, document, hunks…): check before use.
+    private var wrapStale = true
 
     var scrollOrigin: CGPoint = .zero {
         didSet {
@@ -286,7 +303,11 @@ final class CodeCanvasView: NSView {
 
     /// Gives every change a small button that puts it back the way the left side has it.
     var showsRevertButtons = false {
-        didSet { if showsRevertButtons != oldValue { invalidate(.decor) } }
+        didSet {
+            guard showsRevertButtons != oldValue else { return }
+            wrapStale = true
+            invalidate(.decor)
+        }
     }
     /// The change that was under the pointer when the context menu was last asked for.
     private(set) var contextHunk: Int?
@@ -297,6 +318,7 @@ final class CodeCanvasView: NSView {
     var commitTicks: CommitTicks? {
         didSet {
             guard commitTicks != oldValue else { return }
+            if (commitTicks == nil) != (oldValue == nil) { wrapStale = true }
             tickStateCache = nil
             invalidate(.decor)
         }
@@ -312,7 +334,11 @@ final class CodeCanvasView: NSView {
 
     /// Conflicts git left in the right side's text (a file being merged), each given buttons that resolve it.
     var conflicts: [ConflictBlock] = [] {
-        didSet { if conflicts != oldValue { invalidate(.decor) } }
+        didSet {
+            guard conflicts != oldValue else { return }
+            if conflicts.isEmpty != oldValue.isEmpty { wrapStale = true }
+            invalidate(.decor)
+        }
     }
     private var conflictLayers: [StillLayer] = []
     private var conflictHits: [(rect: CGRect, block: Int, choice: ConflictChoice)] = []
@@ -331,6 +357,7 @@ final class CodeCanvasView: NSView {
             // Only the right pane's gutter shows them; the text moves over when the column's width changes.
             panes[1].dropGutterTiles()
             if annotations?.columns != oldValue?.columns {
+                wrapStale = true
                 container?.updateDocumentSize()
                 invalidate([.geometry, .scroll, .decor, .selection])
             } else {
@@ -490,6 +517,8 @@ final class CodeCanvasView: NSView {
         matchesByLine = [[:], [:]]
         currentMatch = -1
         invalidateTextCaches()
+        wrapStore.reset()
+        wrapStale = true
         rebuildHunkRows()
         invalidate(.everything)
     }
@@ -500,6 +529,8 @@ final class CodeCanvasView: NSView {
         let caret = editSelection
         requestedMode = mode
         selection = nil
+        wrapStore.needsLayout = true
+        wrapStale = true
         rebuildHunkRows()
         if let caret { selection = TextSelection(pane: .right, anchor: rowPosition(caret.anchor), head: rowPosition(caret.head)) }
         invalidate(.everything)
@@ -581,7 +612,10 @@ final class CodeCanvasView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
         super.setFrameSize(newSize)
-        if changed { invalidate([.geometry, .scroll]) }
+        if changed {
+            wrapStale = true
+            invalidate([.geometry, .scroll])
+        }
     }
 
     // MARK: Geometry
@@ -607,6 +641,153 @@ final class CodeCanvasView: NSView {
         case .unified: return doc.unifiedRow(ofLine: line, side: side)
         case .single: return line
         }
+    }
+
+    // MARK: Wrapping
+
+    /// The wrapping, brought up to date; nil when lines do not wrap, and every row is then one line tall.
+    private var wrap: WrapLayout? {
+        guard wrapsLines, let doc = document, case .text = doc.content else { return nil }
+        if wrapStale { refreshWrap(doc) }
+        return wrapStore
+    }
+
+    /// How far a side's text may run before it breaks, in the current mode.
+    private func wrapWidth(_ side: Side) -> CGFloat {
+        let pane: Side = mode == .sideBySide ? side : .right
+        // Over the code, the buttons at the right edge would cover the ends of the rows.
+        let buttons = mode != .sideBySide && (showsRevertButtons || commitTicks != nil || !conflicts.isEmpty)
+            ? (conflicts.isEmpty ? revertSize + tickSize + 26 : 260) : 0
+        return max(codeFont.charWidth * 8, textRect(pane).width - textInset - codeFont.charWidth - buttons)
+    }
+
+    private func refreshWrap(_ doc: DiffDocument) {
+        wrapStale = false
+        var changed = false
+        for side in [Side.left, .right] {
+            let width = wrapWidth(side)
+            let count = doc.buffer(side).lines.count
+            guard width != wrapStore.widths[side.rawValue] || wrapStore.breaks[side.rawValue].count != count else { continue }
+            wrapStore.widths[side.rawValue] = width
+            let breaks = (0..<count).map { lineBreaks(side, $0, width: width) }
+            // A pane resized by a point usually breaks no line differently.
+            if breaks != wrapStore.breaks[side.rawValue] {
+                wrapStore.breaks[side.rawValue] = breaks
+                changed = true
+            }
+        }
+        if changed || wrapStore.needsLayout {
+            wrapStore.build(doc, mode: mode)
+            // Rows moved, so what was drawn for them is in the wrong place, and the scroll space changed height
+            // (outside of whatever asked, which may be in the middle of drawing).
+            dirty.formUnion(.everything)
+            needsDisplay = true
+            DispatchQueue.main.async { [weak self] in self?.container?.updateDocumentSize() }
+        }
+    }
+
+    /// Where a line of a side breaks at `width`; nil when it fits on one row.
+    private func lineBreaks(_ side: Side, _ index: Int, width: CGFloat) -> [Int32]? {
+        guard let doc = document else { return nil }
+        let text = doc.buffer(side).lines[index]
+        // Most lines plainly fit and need no layout. Characters outside ASCII count double (triple past the
+        // Basic Multilingual Plane), which no fallback font's glyphs outgrow.
+        var columns = 0
+        for b in text.utf8 {
+            if b == 9 { columns += 4 - columns % 4 } else if b < 0x80 { columns += 1 } else if b >= 0xF0 { columns += 3 } else if b >= 0xC0 { columns += 2 }
+        }
+        if CGFloat(columns) * codeFont.charWidth <= width - codeFont.charWidth * 2 { return nil }
+        let display = Self.displayText(text)
+        // Colours do not change where glyphs go, so a plain line measures the same as the one drawn.
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: display, attributes: [
+            .font: codeFont.font, .paragraphStyle: paragraphStyle, .ligature: 0,
+        ]))
+        return WrapLayout.breaks(of: line, text: display as NSString, width: width)
+    }
+
+    /// Top of a pane's row, from the top of the pane's content.
+    private func rowY(_ pane: Side, _ row: Int) -> CGFloat {
+        guard let wrap else { return CGFloat(row) * codeFont.lineHeight }
+        return CGFloat(wrap.top(pane, row)) * codeFont.lineHeight
+    }
+
+    /// The pane's row at a height in its content; like `floor(y / lineHeight)`, it may be past either end.
+    private func rowAt(_ pane: Side, y: CGFloat) -> Int {
+        let unit = Int(floor(y / codeFont.lineHeight))
+        guard let wrap else { return unit }
+        return wrap.row(pane, atUnit: unit)
+    }
+
+    /// Height of a pane's content, in line heights.
+    private func paneUnits(_ pane: Side) -> Int { wrap?.paneTotal(pane) ?? paneRowCount(pane) }
+
+    /// Height of the scroll space, in line heights.
+    private var scrollUnits: Int { wrap?.total ?? rowCount }
+
+    /// Where column `column` of a line is drawn: from the start of the text, and from the top of the line's row.
+    private func wrappedPoint(_ side: Side, _ line: Int, column: Int) -> CGPoint {
+        let layout = ctLine(side, line)
+        let x = CTLineGetOffsetForStringIndex(layout, column, nil)
+        guard let wrap, wrap.rows(side, line) > 1 else { return CGPoint(x: x, y: 0) }
+        let sub = wrap.sub(side, line, column: column)
+        let start = wrap.span(side, line, sub: sub).lowerBound
+        return CGPoint(x: x - CTLineGetOffsetForStringIndex(layout, start, nil), y: CGFloat(sub) * codeFont.lineHeight)
+    }
+
+    /// The column of a line under `x` (from the start of the text) on visual row `sub` of the line.
+    private func column(_ side: Side, _ line: Int, sub: Int, x: CGFloat) -> Int {
+        let layout = ctLine(side, line)
+        guard let wrap, wrap.rows(side, line) > 1, let doc = document else {
+            let index = CTLineGetStringIndexForPosition(layout, CGPoint(x: x, y: 0))
+            return max(0, index == kCFNotFound ? 0 : index)
+        }
+        let span = wrap.span(side, line, sub: min(max(0, sub), wrap.rows(side, line) - 1))
+        let x0 = CTLineGetOffsetForStringIndex(layout, span.lowerBound, nil)
+        let index = CTLineGetStringIndexForPosition(layout, CGPoint(x: x + x0, y: 0))
+        var column = max(span.lowerBound, index == kCFNotFound ? 0 : index)
+        if span.upperBound != Int.max, column >= span.upperBound {
+            // Past the end of a row that goes on below: the column at the break would show at the start of the next.
+            let text = doc.buffer(side).lines[line] as NSString
+            column = max(span.lowerBound, text.rangeOfComposedCharacterSequence(at: span.upperBound - 1).location)
+        }
+        return column
+    }
+
+    /// With wrapping, where a caret `delta` visual rows above or below `head` (a position in the right side) lands,
+    /// keeping to `x` from the start of its row.
+    func wrappedVerticalTarget(from head: TextPosition, delta: Int, x: CGFloat) -> TextPosition? {
+        guard let wrap, let doc = document, !doc.right.lines.isEmpty else { return nil }
+        var line = head.row, sub = wrap.sub(.right, head.row, column: head.column)
+        let last = doc.right.lines.count - 1
+        var steps = delta
+        while steps > 0 {
+            if sub + 1 < wrap.rows(.right, line) { sub += 1 } else if line < last { line += 1; sub = 0 } else {
+                return TextPosition(row: last, column: doc.right.lines[last].utf16.count)
+            }
+            steps -= 1
+        }
+        while steps < 0 {
+            if sub > 0 { sub -= 1 } else if line > 0 { line -= 1; sub = wrap.rows(.right, line) - 1 } else {
+                return TextPosition(row: 0, column: 0)
+            }
+            steps += 1
+        }
+        return TextPosition(row: line, column: min(column(.right, line, sub: sub, x: x), doc.right.lines[line].utf16.count))
+    }
+
+    /// With wrapping, how far a column of the right side is from the start of its visual row.
+    func wrappedX(line: Int, column: Int) -> CGFloat { wrappedPoint(.right, line, column: column).x }
+
+    /// A row of the scroll space as it is without wrapping (see `row(forLine:side:)`, `hunkRow`), as a height in it.
+    func scrollY(forRow row: Int) -> CGFloat {
+        guard let wrap, let doc = document else { return CGFloat(row) * codeFont.lineHeight }
+        return CGFloat(wrap.unit(forRow: Double(row), doc)) * codeFont.lineHeight
+    }
+
+    /// The other way: the row of the scroll space, as it is without wrapping, at a height in it.
+    func row(atScrollY y: CGFloat) -> Int {
+        guard let wrap, let doc = document else { return Int(y / codeFont.lineHeight) }
+        return Int(wrap.row(forUnit: Double(max(0, y)) / Double(codeFont.lineHeight), doc))
     }
 
     private func digits(_ n: Int) -> Int { max(3, String(max(1, n)).count) }
@@ -668,7 +849,9 @@ final class CodeCanvasView: NSView {
     func documentSize(viewport: CGSize) -> CGSize {
         guard let doc = document, case .text = doc.content else { return viewport }
         let lh = codeFont.lineHeight
-        let height = CGFloat(rowCount) * lh + bottomPadding
+        let height = CGFloat(scrollUnits) * lh + bottomPadding
+        // Wrapped lines fit the width: nothing to scroll sideways to.
+        if wrap != nil { return CGSize(width: viewport.width, height: max(height, viewport.height)) }
         let columns: Int
         let available: CGFloat
         switch mode {
@@ -710,7 +893,7 @@ final class CodeCanvasView: NSView {
         let h = bounds.height
         let lh = codeFont.lineHeight
         let pad = bottomPadding
-        let maxScroll = max(0, CGFloat(rowCount) * lh + pad - h)
+        let maxScroll = max(0, CGFloat(scrollUnits) * lh + pad - h)
         let y = min(max(scrollOrigin.y, 0), maxScroll)
         let overscroll = pixelRound(scrollOrigin.y - y)
         let maxX = max(0, (container?.documentWidth ?? bounds.width) - bounds.width)
@@ -722,13 +905,14 @@ final class CodeCanvasView: NSView {
         }
         let k = maxScroll > 0 ? y / maxScroll : 0
         let anchor = k * max(0, h - pad)
-        let positions = doc.panePositions(forVirtual: Double((y + anchor) / lh))
+        let virtual = Double((y + anchor) / lh)
+        let positions = wrap.map { $0.panePositions(doc, forUnit: virtual) } ?? doc.panePositions(forVirtual: virtual)
         func top(_ position: Double, _ count: Int) -> CGFloat {
             let limit = max(0, CGFloat(count) * lh + pad - h)
             return pixelRound(min(max(CGFloat(position) * lh - anchor, 0), limit)) + overscroll
         }
-        return Scroll(left: top(positions.left, doc.left.lines.count),
-                      right: top(positions.right, doc.right.lines.count), x: x, y: y)
+        return Scroll(left: top(positions.left, paneUnits(.left)),
+                      right: top(positions.right, paneUnits(.right)), x: x, y: y)
     }
 
     /// Maps a row in a pane to the buffer line it displays.
@@ -755,11 +939,10 @@ final class CodeCanvasView: NSView {
         }
     }
 
-    private func visibleRows(top: CGFloat, count: Int) -> ClosedRange<Int>? {
+    private func visibleRows(_ pane: Side, top: CGFloat, count: Int) -> ClosedRange<Int>? {
         guard count > 0 else { return nil }
-        let lh = codeFont.lineHeight
-        let first = min(count - 1, max(0, Int(floor(top / lh))))
-        let last = min(count - 1, max(first, Int(floor((top + bounds.height) / lh))))
+        let first = min(count - 1, max(0, rowAt(pane, y: top)))
+        let last = min(count - 1, max(first, rowAt(pane, y: top + bounds.height)))
         return first...last
     }
 
@@ -823,15 +1006,17 @@ final class CodeCanvasView: NSView {
 
     private static let colorKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
 
+    /// What is drawn of a line: all of it, unless it is too long to lay out quickly.
+    private static func displayText(_ text: String) -> String {
+        text.utf8.count > maxDisplayBytes ? String(text.prefix(maxDisplayBytes / 2)) + " …" : text
+    }
+
     private func makeLine(_ side: Side, _ index: Int) -> CTLine {
         guard let doc = document, index >= 0, index < doc.buffer(side).lines.count else {
             return CTLineCreateWithAttributedString(NSAttributedString())
         }
         let buffer = doc.buffer(side)
-        var text = buffer.lines[index]
-        if text.utf8.count > Self.maxDisplayBytes {
-            text = String(text.prefix(Self.maxDisplayBytes / 2)) + " …"
-        }
+        let text = Self.displayText(buffer.lines[index])
         let attributed = NSMutableAttributedString(string: text, attributes: [
             .font: codeFont.font,
             Self.colorKey: theme.text,
@@ -889,6 +1074,10 @@ final class CodeCanvasView: NSView {
             ctx.scaleBy(x: 1, y: -1)
         }
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        if let wrap {
+            drawWrappedTile(tile, wrap, doc, in: ctx)
+            return
+        }
         let lh = codeFont.lineHeight
         let firstRow = tile.index * Self.tileRows
         let lastRow = min(paneRowCount(tile.pane), firstRow + Self.tileRows) - 1
@@ -928,6 +1117,87 @@ final class CodeCanvasView: NSView {
         }
     }
 
+    /// With wrapping a tile holds `tileRows` visual rows rather than lines: parts of the lines that reach into it.
+    private func drawWrappedTile(_ tile: TileLayer, _ wrap: WrapLayout, _ doc: DiffDocument, in ctx: CGContext) {
+        let lh = codeFont.lineHeight
+        let pane = tile.pane
+        let firstUnit = tile.index * Self.tileRows
+        let endUnit = min(wrap.paneTotal(pane), firstUnit + Self.tileRows)
+        let count = paneRowCount(pane)
+        guard firstUnit < endUnit, count > 0 else { return }
+        let firstRow = max(0, wrap.row(pane, atUnit: firstUnit))
+        let lastRow = min(count - 1, wrap.row(pane, atUnit: endUnit - 1))
+        guard firstRow <= lastRow else { return }
+
+        switch tile.kind {
+        case .text:
+            for row in firstRow...lastRow {
+                guard let src = source(pane: pane, row: row) else { continue }
+                let line = ctLine(src.side, src.line)
+                let top = wrap.top(pane, row)
+                for sub in 0..<wrap.rows(src.side, src.line) {
+                    let unit = top + sub
+                    guard unit >= firstUnit, unit < endUnit else { continue }
+                    let span = wrap.span(src.side, src.line, sub: sub)
+                    let x0 = span.lowerBound > 0 ? CTLineGetOffsetForStringIndex(line, span.lowerBound, nil) : 0
+                    ctx.textPosition = CGPoint(x: textInset - x0, y: CGFloat(unit - firstUnit) * lh + codeFont.baseline)
+                    if span == 0..<Int.max {
+                        CTLineDraw(line, ctx)
+                    } else {
+                        drawGlyphs(of: line, in: span, ctx)
+                    }
+                }
+            }
+        case .gutter:
+            let shift = pane == .right ? annotationWidth : 0
+            let numberWidth = unifiedNumberWidth
+            for row in firstRow...lastRow {
+                let top = wrap.top(pane, row)
+                let y = CGFloat(top - firstUnit) * lh
+                let first = top >= firstUnit
+                if shift > 0, let annotations {
+                    drawAnnotation(annotations, row: row, y: y, height: CGFloat(wrap.top(pane, row + 1) - top) * lh, label: first, in: ctx)
+                }
+                // A line's number goes on its first visual row only.
+                guard first else { continue }
+                if mode == .unified {
+                    let r = doc.unifiedRows[row]
+                    if r.left >= 0 { drawNumber(ctx, Int(r.left) + 1, rightEdge: shift + numberWidth - 4, y: y) }
+                    if r.right >= 0 { drawNumber(ctx, Int(r.right) + 1, rightEdge: shift + numberWidth * 2 - 4, y: y) }
+                    if r.kind != .context {
+                        ctx.textPosition = CGPoint(x: shift + numberWidth * 2 + 4, y: y + codeFont.baseline)
+                        CTLineDraw(signLine(added: r.kind == .added), ctx)
+                    }
+                } else {
+                    drawNumber(ctx, row + 1, rightEdge: shift + gutterWidth - 10, y: y)
+                }
+            }
+        }
+    }
+
+    /// Draws the glyphs of a line that stand for the characters in `range`, where the whole line would put them.
+    private func drawGlyphs(of line: CTLine, in range: Range<Int>, _ ctx: CGContext) {
+        guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { return }
+        for run in runs {
+            let r = CTRunGetStringRange(run)
+            guard r.location < range.upperBound, r.location + r.length > range.lowerBound else { continue }
+            if r.location >= range.lowerBound, r.location + r.length <= range.upperBound {
+                CTRunDraw(run, ctx, CFRange(location: 0, length: 0))
+                continue
+            }
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            var indices = [CFIndex](repeating: 0, count: count)
+            CTRunGetStringIndices(run, CFRange(location: 0, length: 0), &indices)
+            var first = -1, last = -1
+            for g in 0..<count where range.contains(indices[g]) {
+                if first < 0 { first = g }
+                last = g
+            }
+            if first >= 0 { CTRunDraw(run, ctx, CFRange(location: first, length: last - first + 1)) }
+        }
+    }
+
     // MARK: Annotate
 
     /// The line of the right side that a row of the right pane shows, if it shows one.
@@ -948,17 +1218,21 @@ final class CodeCanvasView: NSView {
     private func drawAnnotations(_ annotations: LineAnnotations, in ctx: CGContext, rows: ClosedRange<Int>) {
         let lh = codeFont.lineHeight
         for row in rows {
-            guard let line = rightLine(row: row), let index = annotations.index(atLine: line) else { continue }
-            let entry = annotations.entries[Int(index)]
-            let y = CGFloat(row - rows.lowerBound) * lh
-            let first = annotations.isRunStart(line)
-            ctx.setFillColor(theme.accent.copy(alpha: 0.18 + 0.72 * CGFloat(entry.recency)) ?? theme.accent)
-            // A hairline gap where one commit's lines end and the next one's begin.
-            ctx.fill(CGRect(x: 4, y: y + (first ? 1 : 0), width: 3, height: lh - (first ? 1 : 0)))
-            if first {
-                ctx.textPosition = CGPoint(x: 12, y: y + codeFont.baseline)
-                CTLineDraw(annotationLabel(index, entry), ctx)
-            }
+            drawAnnotation(annotations, row: row, y: CGFloat(row - rows.lowerBound) * lh, height: lh, label: true, in: ctx)
+        }
+    }
+
+    /// One row's bar, `height` tall from `y`, and its label (when `label` allows) if it starts a run.
+    private func drawAnnotation(_ annotations: LineAnnotations, row: Int, y: CGFloat, height: CGFloat, label: Bool, in ctx: CGContext) {
+        guard let line = rightLine(row: row), let index = annotations.index(atLine: line) else { return }
+        let entry = annotations.entries[Int(index)]
+        let first = annotations.isRunStart(line)
+        ctx.setFillColor(theme.accent.copy(alpha: 0.18 + 0.72 * CGFloat(entry.recency)) ?? theme.accent)
+        // A hairline gap where one commit's lines end and the next one's begin.
+        ctx.fill(CGRect(x: 4, y: y + (first ? 1 : 0), width: 3, height: height - (first ? 1 : 0)))
+        if first, label {
+            ctx.textPosition = CGPoint(x: 12, y: y + codeFont.baseline)
+            CTLineDraw(annotationLabel(index, entry), ctx)
         }
     }
 
@@ -977,7 +1251,7 @@ final class CodeCanvasView: NSView {
     func annotationPoint(line: Int) -> CGPoint? {
         guard annotationWidth > 0, annotations?.index(atLine: line) != nil else { return nil }
         let row = mode == .unified ? editRow(forLine: line) : line
-        let y = (CGFloat(row) + 0.5) * codeFont.lineHeight - resolveScroll().right
+        let y = rowY(.right, row) + 0.5 * codeFont.lineHeight - resolveScroll().right
         guard y > 0, y < bounds.height else { return nil }
         return CGPoint(x: annotationX + annotationWidth / 2, y: y)
     }
@@ -987,7 +1261,7 @@ final class CodeCanvasView: NSView {
     private func annotatedLine(at point: CGPoint) -> Int? {
         let width = annotationWidth
         guard width > 0, let annotations, point.x >= annotationX, point.x < annotationX + width else { return nil }
-        let row = Int(floor((point.y + resolveScroll().right) / codeFont.lineHeight))
+        let row = rowAt(.right, y: point.y + resolveScroll().right)
         guard let line = rightLine(row: row), annotations.index(atLine: line) != nil else { return nil }
         return line
     }
@@ -998,9 +1272,8 @@ final class CodeCanvasView: NSView {
             delegate?.canvas(self, hoverAnnotation: nil, anchor: .zero)
             return
         }
-        let lh = codeFont.lineHeight
         let row = mode == .unified ? editRow(forLine: line) : line
-        let anchor = CGPoint(x: annotationX + annotationWidth, y: CGFloat(row) * lh - resolveScroll().right)
+        let anchor = CGPoint(x: annotationX + annotationWidth, y: rowY(.right, row) - resolveScroll().right)
         delegate?.canvas(self, hoverAnnotation: entry, anchor: anchor)
     }
 
@@ -1038,7 +1311,9 @@ final class CodeCanvasView: NSView {
 
     /// Creates the tiles that just scrolled into view and releases the ones that left.
     private func updateTiles(_ pane: Pane, top: CGFloat, x: CGFloat) {
-        let count = paneRowCount(pane.side)
+        // Rows of tiles hold `tileRows` lines each, or with wrapping that many visual rows.
+        let wrapped = wrap != nil
+        let count = paneUnits(pane.side)
         guard count > 0 else { pane.dropTiles(); return }
         let lh = codeFont.lineHeight
         let tileHeight = lh * CGFloat(Self.tileRows)
@@ -1071,7 +1346,8 @@ final class CodeCanvasView: NSView {
                 pane.gutterTiles[index] = makeTile(.gutter, pane: pane, index: index, column: 0,
                                                    frame: CGRect(x: gutter.x, y: y, width: gutter.width, height: height))
             }
-            let content = contentWidth(pane, tile: index, rows: rows)
+            // Wrapped text keeps within the text area.
+            let content = wrapped ? pane.text.bounds.width : contentWidth(pane, tile: index, rows: rows)
             for column in firstColumn...lastColumn {
                 let key = TileKey(index: index, column: column)
                 guard pane.textTiles[key] == nil else { continue }
@@ -1093,6 +1369,8 @@ final class CodeCanvasView: NSView {
 
     private func apply() {
         let started = CACurrentMediaTime()
+        // Bringing the wrapping up to date may find that every row moved.
+        if wrapsLines { _ = wrap }
         let pending = dirty
         dirty = []
         CATransaction.begin()
@@ -1163,7 +1441,7 @@ final class CodeCanvasView: NSView {
             updateTiles(pane, top: top, x: scroll.x)
 
             let count = paneRowCount(pane.side)
-            guard let visible = visibleRows(top: top, count: count) else {
+            guard let visible = visibleRows(pane.side, top: top, count: count) else {
                 pane.clearDecor()
                 continue
             }
@@ -1199,8 +1477,9 @@ final class CodeCanvasView: NSView {
             return
         }
         let lh = codeFont.lineHeight
-        let x = textInset + CTLineGetOffsetForStringIndex(ctLine(.right, src.line), sel.head.column, nil)
-        let frame = CGRect(x: pixelRound(x - 1), y: CGFloat(sel.head.row) * lh, width: 2, height: lh)
+        let point = wrappedPoint(.right, src.line, column: sel.head.column)
+        let x = textInset + point.x
+        let frame = CGRect(x: pixelRound(x - 1), y: rowY(.right, sel.head.row) + point.y, width: 2, height: lh)
         if frame != caretFrame || caretLayer.isHidden {
             caretFrame = frame
             caretLayer.frame = frame
@@ -1223,7 +1502,7 @@ final class CodeCanvasView: NSView {
         if let marked = editor.marked {
             let row = editRow(forLine: marked.row)
             var rects: [CGRect] = []
-            appendRects([marked.range], side: .right, line: marked.row, row: row, to: &rects)
+            appendRects([marked.range], side: .right, line: marked.row, row: row, pane: .right, to: &rects)
             compositionUnderline.set(rects.map { CGRect(x: $0.minX, y: $0.maxY - 1.5, width: $0.width, height: 1.5) }, color: theme.text)
         } else {
             compositionUnderline.clear()
@@ -1294,8 +1573,9 @@ final class CodeCanvasView: NSView {
         let lh = codeFont.lineHeight
         let scroll = resolveScroll()
         let text = textRect(.right)
-        let x0 = xOffset(line: line, column: from), x1 = xOffset(line: line, column: to)
-        return CGRect(x: text.minX + textInset + x0 - scroll.x, y: CGFloat(editRow(forLine: line)) * lh - scroll.right,
+        let start = wrappedPoint(.right, line, column: from)
+        let x0 = start.x, x1 = max(x0, start.x + xOffset(line: line, column: to) - xOffset(line: line, column: from))
+        return CGRect(x: text.minX + textInset + x0 - scroll.x, y: rowY(.right, editRow(forLine: line)) + start.y - scroll.right,
                       width: max(1, x1 - x0), height: lh)
     }
 
@@ -1307,15 +1587,14 @@ final class CodeCanvasView: NSView {
     /// its first line) stays where it is on screen: in the side-by-side view the panes are lined up through
     /// the changes, and a change growing by a line must not make the text being typed jump.
     func performEdit(anchorLine: Int, _ edit: () -> [EditorSession.Outcome]) {
-        let lh = codeFont.lineHeight
-        let before = CGFloat(editRow(forLine: anchorLine)) * lh - resolveScroll().right
+        let before = rowY(.right, editRow(forLine: anchorLine)) - resolveScroll().right
         let digitsBefore = gutterDigits
         let outcomes = edit()
         guard !outcomes.isEmpty else { return }
         textDidChange(outcomes, gutterDigitsBefore: digitsBefore)
         guard mode == .sideBySide, let count = document?.right.lines.count, anchorLine < count else { return }
         for _ in 0..<4 {
-            let after = CGFloat(editRow(forLine: anchorLine)) * lh - resolveScroll().right
+            let after = rowY(.right, editRow(forLine: anchorLine)) - resolveScroll().right
             guard abs(after - before) >= 0.5 else { break }
             container?.scrollBy(dx: 0, dy: after - before)
         }
@@ -1339,7 +1618,11 @@ final class CodeCanvasView: NSView {
         for key in Array(lineCacheNew.keys) where key & 1 == Side.right.rawValue && stale(key >> 1) { lineCacheNew.removeValue(forKey: key) }
         for key in Array(lineCacheOld.keys) where key & 1 == Side.right.rawValue && stale(key >> 1) { lineCacheOld.removeValue(forKey: key) }
 
-        if mode == .unified || gutterDigits != gutterDigitsBefore {
+        if wrapsLines {
+            updateWrap(after: outcomes)
+            // Rows below the edit move, and side by side the lines paired with the edited ones may change height.
+            panes.forEach { $0.dropTiles() }
+        } else if mode == .unified || gutterDigits != gutterDigitsBefore {
             // Rows of the unified view interleave both sides and move with every hunk; a wider gutter moves everything.
             right.dropTiles()
             if gutterDigits != gutterDigitsBefore { panes[0].dropTiles() }
@@ -1381,23 +1664,54 @@ final class CodeCanvasView: NSView {
         container?.updateDocumentSize()
     }
 
+    /// Finds again where the lines that edits rewrote break; the rest keep theirs.
+    private func updateWrap(after outcomes: [EditorSession.Outcome]) {
+        guard let doc = document else { return }
+        let width = wrapStore.widths[Side.right.rawValue]
+        // Several edits at once each count lines as they were before the next: those are found again in full.
+        if width > 0, outcomes.count == 1 {
+            var breaks = wrapStore.breaks[Side.right.rawValue]
+            for outcome in outcomes {
+                let raw = outcome.raw
+                guard raw.start + raw.removed <= breaks.count, raw.start + raw.inserted <= doc.right.lines.count else {
+                    breaks = []
+                    break
+                }
+                breaks.replaceSubrange(raw.start..<(raw.start + raw.removed),
+                                       with: (raw.start..<(raw.start + raw.inserted)).map { lineBreaks(.right, $0, width: width) })
+            }
+            // Anything that does not add up is found again in full.
+            wrapStore.breaks[Side.right.rawValue] = breaks
+        } else {
+            wrapStore.breaks[Side.right.rawValue] = []
+        }
+        wrapStore.needsLayout = true
+        wrapStale = true
+    }
+
     /// New hunks for the text on screen (the real diff, back from git): the line with the caret, or the
     /// top line, stays where it is on screen while the two sides line up again around it.
     func hunksDidChange(_ change: () -> Void) {
         guard let doc = document else { change(); return }
         let lh = codeFont.lineHeight
         let caret = editSelection
-        let anchorLine = caret?.head.row ?? Int((resolveScroll().right + lh / 2) / lh)
-        let before = CGFloat(editRow(forLine: anchorLine)) * lh - resolveScroll().right
+        let anchorLine = caret?.head.row ?? max(0, rowAt(.right, y: resolveScroll().right + lh / 2))
+        let before = rowY(.right, editRow(forLine: anchorLine)) - resolveScroll().right
         change()
         if let focused = focusedHunk, focused >= doc.hunks.count { focusedHunk = nil }
         rebuildHunkRows()
         if mode == .unified { panes[1].dropTiles() }
+        if wrapsLines {
+            // Lines pair up differently around the new changes, and the rows move with them.
+            wrapStore.needsLayout = true
+            wrapStale = true
+            panes.forEach { $0.dropTiles() }
+        }
         if let caret { selection = TextSelection(pane: .right, anchor: rowPosition(caret.anchor), head: rowPosition(caret.head)) }
         invalidate([.decor, .selection, .scroll])
         container?.updateDocumentSize()
         for _ in 0..<4 {
-            let after = CGFloat(editRow(forLine: anchorLine)) * lh - resolveScroll().right
+            let after = rowY(.right, editRow(forLine: anchorLine)) - resolveScroll().right
             guard abs(after - before) >= 0.5 else { break }
             container?.scrollBy(dx: 0, dy: after - before)
         }
@@ -1411,7 +1725,8 @@ final class CodeCanvasView: NSView {
         let width = textRect(.right).width
         for _ in 0..<4 {
             let scroll = resolveScroll()
-            let y = CGFloat(sel.head.row) * lh - scroll.right
+            let line = linePosition(sel.head)
+            let y = rowY(.right, sel.head.row) + wrappedPoint(.right, line.row, column: line.column).y - scroll.right
             var dy: CGFloat = 0
             if y < lh * 0.5 {
                 dy = y - lh * 0.5
@@ -1419,9 +1734,10 @@ final class CodeCanvasView: NSView {
                 dy = y + lh * 1.5 - bounds.height
             }
             var dx: CGFloat = 0
-            let line = linePosition(sel.head)
             let x = textInset + xOffset(line: line.row, column: line.column) - scroll.x
-            if x < margin, scroll.x > 0 {
+            if wrapsLines {
+                // Nothing scrolls sideways.
+            } else if x < margin, scroll.x > 0 {
                 dx = max(-scroll.x, x - margin)
             } else if x > width - margin {
                 dx = x - (width - margin)
@@ -1432,15 +1748,32 @@ final class CodeCanvasView: NSView {
     }
 
     /// Rectangles covering `ranges` of a line, in the text layer's coordinates.
-    private func appendRects(_ ranges: [Range<Int>], side: Side, line: Int, row: Int, to rects: inout [CGRect]) {
+    private func appendRects(_ ranges: [Range<Int>], side: Side, line: Int, row: Int, pane: Side, to rects: inout [CGRect]) {
         guard !ranges.isEmpty else { return }
         let lh = codeFont.lineHeight
         let layout = ctLine(side, line)
-        for r in ranges {
-            let x0 = CTLineGetOffsetForStringIndex(layout, r.lowerBound, nil)
-            let x1 = CTLineGetOffsetForStringIndex(layout, r.upperBound, nil)
-            guard x1 > x0 else { continue }
-            rects.append(CGRect(x: textInset + x0, y: CGFloat(row) * lh + 1, width: x1 - x0, height: lh - 2))
+        let top = rowY(pane, row)
+        guard let wrap, wrap.rows(side, line) > 1 else {
+            for r in ranges {
+                let x0 = CTLineGetOffsetForStringIndex(layout, r.lowerBound, nil)
+                let x1 = CTLineGetOffsetForStringIndex(layout, r.upperBound, nil)
+                guard x1 > x0 else { continue }
+                rects.append(CGRect(x: textInset + x0, y: top + 1, width: x1 - x0, height: lh - 2))
+            }
+            return
+        }
+        // A range across a break gets a rectangle on each visual row it reaches.
+        for sub in 0..<wrap.rows(side, line) {
+            let span = wrap.span(side, line, sub: sub)
+            let start = CTLineGetOffsetForStringIndex(layout, span.lowerBound, nil)
+            for r in ranges {
+                let a = max(r.lowerBound, span.lowerBound), b = min(r.upperBound, span.upperBound)
+                guard a < b else { continue }
+                let x0 = CTLineGetOffsetForStringIndex(layout, a, nil) - start
+                let x1 = CTLineGetOffsetForStringIndex(layout, b, nil) - start
+                guard x1 > x0 else { continue }
+                rects.append(CGRect(x: textInset + x0, y: top + CGFloat(sub) * lh + 1, width: x1 - x0, height: lh - 2))
+            }
         }
     }
 
@@ -1469,14 +1802,14 @@ final class CodeCanvasView: NSView {
                 if start > rows.upperBound { break }
                 let k = kindIndex(hunk.kind)
                 if n == 0 {
-                    marks[k].append(CGRect(x: 0, y: CGFloat(start) * lh - 1, width: bandWidth, height: 2))
+                    marks[k].append(CGRect(x: 0, y: rowY(side, start) - 1, width: bandWidth, height: 2))
                 } else {
                     // Clipped to the window so a huge hunk never makes a huge layer.
                     let a = max(start, rows.lowerBound), b = min(start + n, rows.upperBound)
                     if a < b {
-                        let y = CGFloat(a) * lh, height = CGFloat(b - a) * lh
+                        let y = rowY(side, a), height = rowY(side, b) - y
                         lines[k].append(CGRect(x: 0, y: y, width: bandWidth, height: height))
-                        if let ticks { appendExcluded(ticks, side: side, lines: a..<b, row: a, width: bandWidth, to: &excluded) }
+                        if let ticks { appendExcluded(ticks, side: side, lines: a..<b, row: a, pane: side, width: bandWidth, to: &excluded) }
                         if focusedHunk == index {
                             bars[0].append(CGRect(x: side == .left ? bandWidth - 2.5 : 0, y: y, width: 2.5, height: height))
                             barColors[0] = theme.mark(hunk.kind)
@@ -1488,7 +1821,7 @@ final class CodeCanvasView: NSView {
                         while line < inlineEnd {
                             // A line that stays out of the commit is pale, without the words that changed in it.
                             if ticks?.isExcluded(side, line) != true {
-                                appendRects(inline[line - start], side: side, line: line, row: line, to: &words[k])
+                                appendRects(inline[line - start], side: side, line: line, row: line, pane: side, to: &words[k])
                             }
                             line += 1
                         }
@@ -1510,12 +1843,13 @@ final class CodeCanvasView: NSView {
                 var next = row + 1
                 while next < end, data[next].kind == first.kind, data[next].hunk == first.hunk { next += 1 }
                 let group = first.kind == .added ? 0 : 1
-                let rect = CGRect(x: 0, y: CGFloat(row) * lh, width: bandWidth, height: CGFloat(next - row) * lh)
+                let rowTop = rowY(.right, row)
+                let rect = CGRect(x: 0, y: rowTop, width: bandWidth, height: rowY(.right, next) - rowTop)
                 lines[group].append(rect)
                 if let ticks {
                     let side: Side = first.kind == .added ? .right : .left
                     let firstLine = Int(side == .left ? first.left : first.right)
-                    appendExcluded(ticks, side: side, lines: firstLine..<(firstLine + next - row), row: row, width: bandWidth, to: &excluded)
+                    appendExcluded(ticks, side: side, lines: firstLine..<(firstLine + next - row), row: row, pane: .right, width: bandWidth, to: &excluded)
                 }
                 if let focused = focusedHunk, Int(first.hunk) == focused {
                     bars[group].append(CGRect(x: 0, y: rect.minY, width: 2.5, height: rect.height))
@@ -1526,12 +1860,12 @@ final class CodeCanvasView: NSView {
                         if first.kind == .removed {
                             let line = Int(data[i].left), offset = line - hunk.leftStart
                             if offset >= 0, offset < hunk.leftInline.count, ticks?.isExcluded(.left, line) != true {
-                                appendRects(hunk.leftInline[offset], side: .left, line: line, row: i, to: &words[1])
+                                appendRects(hunk.leftInline[offset], side: .left, line: line, row: i, pane: .right, to: &words[1])
                             }
                         } else {
                             let line = Int(data[i].right), offset = line - hunk.rightStart
                             if offset >= 0, offset < hunk.rightInline.count, ticks?.isExcluded(.right, line) != true {
-                                appendRects(hunk.rightInline[offset], side: .right, line: line, row: i, to: &words[0])
+                                appendRects(hunk.rightInline[offset], side: .right, line: line, row: i, pane: .right, to: &words[0])
                             }
                         }
                     }
@@ -1549,9 +1883,9 @@ final class CodeCanvasView: NSView {
             for row in rows where hits.count < 2000 {
                 guard let src = source(pane: pane.side, row: row),
                       let ranges = matchesByLine[src.side.rawValue][src.line] else { continue }
-                appendRects(ranges, side: src.side, line: src.line, row: row, to: &hits)
+                appendRects(ranges, side: src.side, line: src.line, row: row, pane: pane.side, to: &hits)
                 if let active, active.side == src.side, active.line == src.line {
-                    appendRects([active.range], side: src.side, line: src.line, row: row, to: &current)
+                    appendRects([active.range], side: src.side, line: src.line, row: row, pane: pane.side, to: &current)
                 }
             }
         }
@@ -1568,7 +1902,9 @@ final class CodeCanvasView: NSView {
             let text = textRect(pane.side)
             pane.focus.isHidden = false
             pane.focus.backgroundColor = theme.focusLine
-            pane.focus.frame = CGRect(x: text.minX - bandRect(pane.side).minX, y: CGFloat(focusRow) * lh, width: text.width, height: lh)
+            let focusTop = rowY(pane.side, focusRow)
+            pane.focus.frame = CGRect(x: text.minX - bandRect(pane.side).minX, y: focusTop, width: text.width,
+                                      height: wrap == nil ? lh : rowY(pane.side, focusRow + 1) - focusTop)
         } else {
             pane.focus.isHidden = true
         }
@@ -1585,10 +1921,11 @@ final class CodeCanvasView: NSView {
     }
 
     /// Rectangles over the lines of `lines` (shown from `row` on) that stay out of the commit, one per run of them.
-    private func appendExcluded(_ ticks: CommitTicks, side: Side, lines: Range<Int>, row: Int, width: CGFloat, to rects: inout [CGRect]) {
-        let lh = codeFont.lineHeight
+    private func appendExcluded(_ ticks: CommitTicks, side: Side, lines: Range<Int>, row: Int, pane: Side, width: CGFloat,
+                                to rects: inout [CGRect]) {
         func add(_ run: Range<Int>) {
-            rects.append(CGRect(x: 0, y: CGFloat(row + run.lowerBound - lines.lowerBound) * lh, width: width, height: CGFloat(run.count) * lh))
+            let top = rowY(pane, row + run.lowerBound - lines.lowerBound)
+            rects.append(CGRect(x: 0, y: top, width: width, height: rowY(pane, row + run.upperBound - lines.lowerBound) - top))
         }
         guard ticks.included else { add(lines); return }
         let out = side == .left ? ticks.removed : ticks.added
@@ -1615,6 +1952,11 @@ final class CodeCanvasView: NSView {
                 for row in first...last {
                     guard let src = source(pane: pane.side, row: row) else { continue }
                     let layout = ctLine(src.side, src.line)
+                    if let wrap, wrap.rows(src.side, src.line) > 1 {
+                        appendWrappedSelection(wrap, src, row: row, pane: pane.side, from: row == lower.row ? lower.column : 0,
+                                               to: row == upper.row ? upper.column : nil, to: &rects)
+                        continue
+                    }
                     let x0 = row == lower.row ? CTLineGetOffsetForStringIndex(layout, lower.column, nil) : 0
                     var x1: CGFloat
                     if row == upper.row {
@@ -1624,20 +1966,50 @@ final class CodeCanvasView: NSView {
                         x1 = CGFloat(CTLineGetTypographicBounds(layout, nil, nil, nil)) + codeFont.charWidth
                     }
                     x1 = max(x1, x0)
-                    rects.append(CGRect(x: textInset + x0, y: CGFloat(row) * lh, width: x1 - x0, height: lh))
+                    rects.append(CGRect(x: textInset + x0, y: rowY(pane.side, row), width: x1 - x0, height: lh))
                 }
             }
         }
         pane.selection.set(rects, color: theme.selection)
     }
 
+    /// The selected part of a wrapped line, from column `from` to `to` (nil: on through the line break), one
+    /// rectangle per visual row it covers.
+    private func appendWrappedSelection(_ wrap: WrapLayout, _ src: (side: Side, line: Int), row: Int, pane: Side,
+                                        from: Int, to: Int?, to rects: inout [CGRect]) {
+        let lh = codeFont.lineHeight
+        let layout = ctLine(src.side, src.line)
+        let top = rowY(pane, row)
+        let count = wrap.rows(src.side, src.line)
+        for sub in 0..<count {
+            let span = wrap.span(src.side, src.line, sub: sub)
+            let last = sub == count - 1
+            let a = max(from, span.lowerBound)
+            // Starts on a later row, or ended at the very start of this one.
+            if !last, a >= span.upperBound { continue }
+            if let to, sub > 0, to <= span.lowerBound { break }
+            let start = CTLineGetOffsetForStringIndex(layout, span.lowerBound, nil)
+            let x0 = CTLineGetOffsetForStringIndex(layout, a, nil) - start
+            var x1: CGFloat
+            if let to, to <= span.upperBound {
+                x1 = CTLineGetOffsetForStringIndex(layout, to, nil) - start
+            } else if last {
+                // Reaches one cell past the end, standing in for the line break.
+                x1 = CGFloat(CTLineGetTypographicBounds(layout, nil, nil, nil)) - start + codeFont.charWidth
+            } else {
+                x1 = CTLineGetOffsetForStringIndex(layout, span.upperBound, nil) - start
+            }
+            x1 = max(x1, x0)
+            rects.append(CGRect(x: textInset + x0, y: top + CGFloat(sub) * lh, width: x1 - x0, height: lh))
+        }
+    }
+
     /// The curved ribbons joining each change across the divider.
     private func updateConnectors(_ doc: DiffDocument, _ scroll: Scroll) {
-        let lh = codeFont.lineHeight
         let h = bounds.height
         let x1 = connectorWidth
         let bend = connectorWidth * 0.5
-        let firstLeft = max(0, Int(floor(scroll.left / lh))), firstRight = max(0, Int(floor(scroll.right / lh)))
+        let firstLeft = max(0, rowAt(.left, y: scroll.left)), firstRight = max(0, rowAt(.right, y: scroll.right))
         var index = min(firstHunk(doc, side: .left, endingAtOrAfter: firstLeft),
                         firstHunk(doc, side: .right, endingAtOrAfter: firstRight))
         let fills = [CGMutablePath(), CGMutablePath(), CGMutablePath()]
@@ -1645,10 +2017,10 @@ final class CodeCanvasView: NSView {
         var outlineColor: CGColor?
         while index < doc.hunks.count {
             let hunk = doc.hunks[index]
-            var l0 = CGFloat(hunk.leftStart) * lh - scroll.left
-            var l1 = l0 + CGFloat(hunk.leftCount) * lh
-            var r0 = CGFloat(hunk.rightStart) * lh - scroll.right
-            var r1 = r0 + CGFloat(hunk.rightCount) * lh
+            var l0 = rowY(.left, hunk.leftStart) - scroll.left
+            var l1 = rowY(.left, hunk.leftStart + hunk.leftCount) - scroll.left
+            var r0 = rowY(.right, hunk.rightStart) - scroll.right
+            var r1 = rowY(.right, hunk.rightStart + hunk.rightCount) - scroll.right
             if min(l0, r0) > h { break }
             if max(l1, r1) >= 0 {
                 if hunk.leftCount == 0 { l0 -= 1; l1 += 1 }
@@ -1717,11 +2089,11 @@ final class CodeCanvasView: NSView {
         let states = ticks ? tickStates(doc) : []
         var index = 0
         if sideBySide {
-            index = min(firstHunk(doc, side: .left, endingAtOrAfter: max(0, Int(floor(scroll.left / lh)))),
-                        firstHunk(doc, side: .right, endingAtOrAfter: max(0, Int(floor(scroll.right / lh)))))
+            index = min(firstHunk(doc, side: .left, endingAtOrAfter: max(0, rowAt(.left, y: scroll.left))),
+                        firstHunk(doc, side: .right, endingAtOrAfter: max(0, rowAt(.right, y: scroll.right))))
         } else {
             // The first change that reaches down to the top of the viewport.
-            let topRow = Int(floor(scroll.right / lh))
+            let topRow = rowAt(.right, y: scroll.right)
             var lo = 0, hi = doc.hunks.count
             while lo < hi {
                 let mid = (lo + hi) / 2
@@ -1735,16 +2107,17 @@ final class CodeCanvasView: NSView {
             let bottom: CGFloat // where the change ends, in view coordinates
             let rest: CGFloat   // where its button sits while the change starts on screen
             if sideBySide {
-                let l0 = CGFloat(hunk.leftStart) * lh - scroll.left, r0 = CGFloat(hunk.rightStart) * lh - scroll.right
+                let l0 = rowY(.left, hunk.leftStart) - scroll.left, r0 = rowY(.right, hunk.rightStart) - scroll.right
                 if min(l0, r0) > h { break }
-                bottom = max(l0 + CGFloat(hunk.leftCount) * lh, r0 + CGFloat(hunk.rightCount) * lh)
+                bottom = max(rowY(.left, hunk.leftStart + hunk.leftCount) - scroll.left,
+                             rowY(.right, hunk.rightStart + hunk.rightCount) - scroll.right)
                 // Midway along the top edge of the ribbon; a side with no lines is just a hairline there.
                 let left = l0 + (hunk.leftCount > 0 ? lh / 2 : 0), right = r0 + (hunk.rightCount > 0 ? lh / 2 : 0)
                 rest = (left + right) / 2 - size / 2
             } else {
-                let top = CGFloat(hunkRow(index)) * lh - scroll.right
+                let top = rowY(.right, hunkRow(index)) - scroll.right
                 if top > h { break }
-                bottom = top + CGFloat(hunk.leftCount + hunk.rightCount) * lh
+                bottom = rowY(.right, hunkRow(index) + hunk.leftCount + hunk.rightCount) - scroll.right
                 rest = top + (lh - size) / 2
             }
             // A change taller than the viewport keeps its buttons in sight for as long as any of it is.
@@ -1877,7 +2250,7 @@ final class CodeCanvasView: NSView {
         var used = 0
         for (index, block) in conflicts.enumerated() {
             let row = mode == .unified ? doc.unifiedRow(ofLine: block.start, side: .right) : block.start
-            let top = CGFloat(row) * lh - scroll.right
+            let top = rowY(.right, row) - scroll.right
             guard top > -lh, top < h else { continue }
             var x = right
             for (choice, title) in Self.conflictChoices.reversed() {
@@ -1979,7 +2352,7 @@ final class CodeCanvasView: NSView {
         if let hit = revertHit(at: point) ?? tickHit(at: point) { return hit }
         let side = pane(at: point)
         let scroll = resolveScroll()
-        let row = Int(floor((point.y + (side == .left ? scroll.left : scroll.right)) / codeFont.lineHeight))
+        let row = rowAt(side, y: point.y + (side == .left ? scroll.left : scroll.right))
         guard row >= 0, row < paneRowCount(side) else { return nil }
         switch mode {
         case .unified:
@@ -2051,9 +2424,9 @@ final class CodeCanvasView: NSView {
 
     /// Overview of every change in the file, plus the viewport position.
     private func updateRuler(_ doc: DiffDocument, _ scroll: Scroll, marks: Bool) {
-        let total = rowCount
-        ruler.isHidden = total == 0
-        guard total > 0 else { return }
+        ruler.isHidden = rowCount == 0
+        guard rowCount > 0 else { return }
+        let total = scrollUnits
         let lh = codeFont.lineHeight
         let h = bounds.height
         let scale = rulerScale
@@ -2066,9 +2439,12 @@ final class CodeCanvasView: NSView {
         }
         guard marks else { return }
         let paths = [CGMutablePath(), CGMutablePath(), CGMutablePath()]
+        let wrap = self.wrap
         for (index, hunk) in doc.hunks.enumerated() where index < hunkRows.count {
-            let span = mode == .unified ? hunk.leftCount + hunk.rightCount : max(hunk.leftCount, hunk.rightCount)
-            paths[kindIndex(hunk.kind)].addRect(CGRect(x: 3, y: CGFloat(hunkRows[index]) * scale,
+            var start = hunkRows[index]
+            var span = mode == .unified ? hunk.leftCount + hunk.rightCount : max(hunk.leftCount, hunk.rightCount)
+            if let wrap { (start, span) = wrap.hunkUnits(index, row: start, doc) }
+            paths[kindIndex(hunk.kind)].addRect(CGRect(x: 3, y: CGFloat(start) * scale,
                                                        width: rulerWidth - 6, height: max(2, CGFloat(span) * scale)))
         }
         for k in 0..<3 {
@@ -2080,7 +2456,7 @@ final class CodeCanvasView: NSView {
 
     /// Points per row on the overview ruler.
     private var rulerScale: CGFloat {
-        let total = CGFloat(rowCount) + bottomPadding / codeFont.lineHeight
+        let total = CGFloat(scrollUnits) + bottomPadding / codeFont.lineHeight
         return min(codeFont.lineHeight, bounds.height / max(1, total))
     }
 
@@ -2096,7 +2472,8 @@ final class CodeCanvasView: NSView {
         guard count > 0 else { return nil }
         let scroll = resolveScroll()
         let top = pane == .left ? scroll.left : scroll.right
-        let rawRow = Int(floor((point.y + top) / codeFont.lineHeight))
+        let y = point.y + top
+        let rawRow = rowAt(pane, y: y)
         if rawRow < 0 { return TextPosition(row: 0, column: 0) }
         let row = min(rawRow, count - 1)
         guard let src = source(pane: pane, row: row) else { return nil }
@@ -2105,8 +2482,9 @@ final class CodeCanvasView: NSView {
             return TextPosition(row: row, column: CTLineGetStringRange(line).length)
         }
         let x = point.x - (textRect(pane).minX + textInset - scroll.x)
-        let index = CTLineGetStringIndexForPosition(line, CGPoint(x: x, y: 0))
-        return TextPosition(row: row, column: max(0, index == kCFNotFound ? 0 : index))
+        // Which of the line's visual rows the point is on.
+        let sub = wrap.map { Int(floor(y / codeFont.lineHeight)) - $0.top(pane, row) } ?? 0
+        return TextPosition(row: row, column: column(src.side, src.line, sub: sub, x: x))
     }
 
     private func rowText(pane: Side, row: Int) -> NSString {
@@ -2257,7 +2635,7 @@ final class CodeCanvasView: NSView {
     func currentLineNumber() -> Int {
         if let sel = selection, let src = source(pane: sel.pane, row: sel.lower.row) { return src.line + 1 }
         let scroll = resolveScroll()
-        let row = max(0, Int((scroll.right + bounds.height * 0.3) / codeFont.lineHeight))
+        let row = max(0, rowAt(.right, y: scroll.right + bounds.height * 0.3))
         if let src = source(pane: .right, row: min(row, max(0, paneRowCount(.right) - 1))) { return src.line + 1 }
         return 1
     }
@@ -2271,7 +2649,7 @@ final class CodeCanvasView: NSView {
             return (doc.rightLine(forLine: src.line, side: .left) + 1, 1)
         }
         let scroll = resolveScroll()
-        let row = max(0, Int((scroll.right + bounds.height * 0.3) / codeFont.lineHeight))
+        let row = max(0, rowAt(.right, y: scroll.right + bounds.height * 0.3))
         guard let src = source(pane: .right, row: min(row, max(0, paneRowCount(.right) - 1))) else { return (1, 1) }
         return (doc.rightLine(forLine: src.line, side: src.side) + 1, 1)
     }
@@ -2519,6 +2897,8 @@ final class CodeScrollContainer: NSView {
 
     func updateDocumentSize() {
         let size = canvas.documentSize(viewport: bounds.size)
+        // Wrapped lines never scroll sideways, so there is no scroller for it.
+        if scrollView.hasHorizontalScroller == canvas.wrapsLines { scrollView.hasHorizontalScroller = !canvas.wrapsLines }
         if spacer.frame.size != size {
             spacer.setFrameSize(size)
             // Shrinking the document can leave the clip view past the new end.
@@ -2597,10 +2977,18 @@ final class CodeScrollContainer: NSView {
 
     /// Scrolls so `row` sits `fraction` of the way down the viewport.
     func scroll(toRow row: Int, fraction: CGFloat = 0.25, animated: Bool) {
-        scroll(toY: CGFloat(row) * canvas.codeFont.lineHeight - bounds.height * fraction, animated: animated)
+        scroll(toY: canvas.scrollY(forRow: row) - bounds.height * fraction, animated: animated)
     }
 
     /// Row currently at the top of the viewport.
-    var topRow: Int { Int(scrollY / canvas.codeFont.lineHeight) }
+    var topRow: Int { canvas.row(atScrollY: scrollY) }
     var visibleRowCount: Int { Int(bounds.height / canvas.codeFont.lineHeight) }
+
+    /// Whether `row` is in view with at least `above` line heights over it and `below` under it.
+    func shows(row: Int, above: Int, below: Int) -> Bool {
+        guard canvas.wrapsLines else { return row >= topRow + above && row <= topRow + visibleRowCount - below }
+        let lh = canvas.codeFont.lineHeight
+        let y = canvas.scrollY(forRow: row) - scrollY
+        return y >= CGFloat(above) * lh && y <= bounds.height - CGFloat(below) * lh
+    }
 }

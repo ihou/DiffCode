@@ -218,6 +218,11 @@ private struct ViewerHeader: View {
                     Divider().frame(height: 14)
                 }
                 if viewer.isTextDocument, shed < .buttons {
+                    IconButton(symbol: "arrow.turn.down.left", help: L("Soft-Wrap Lines", "自动换行"), isActive: store.settings.wrapLines, size: 12.5) {
+                        viewer.toggleWrap()
+                    }
+                }
+                if viewer.isTextDocument, shed < .buttons {
                     let available = viewer.annotating || viewer.canAnnotate
                     IconButton(symbol: "person.text.rectangle", help: L("Annotate with Git Blame", "逐行追溯 (Blame)：每行最后由谁在何时修改"),
                                isActive: viewer.annotating, size: 12.5) {

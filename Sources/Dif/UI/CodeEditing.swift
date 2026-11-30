@@ -225,9 +225,18 @@ extension CodeCanvasView: @preconcurrency NSTextInputClient {
         guard let editor, let sel = editSelection else { return }
         editor.closeGroup()
         let head = sel.head
-        let x = goalX ?? xOffset(line: head.row, column: head.column)
         let row = head.row + delta
         let target: TextPosition
+        if wrapsLines {
+            // Wrapped lines are stepped through a visual row at a time, keeping to the place along the row.
+            let x = goalX ?? wrappedX(line: head.row, column: head.column)
+            target = wrappedVerticalTarget(from: head, delta: delta, x: x) ?? head
+            setSelection(extend ? (sel.anchor, target) : (target, target))
+            goalX = x
+            revealCaret()
+            return
+        }
+        let x = goalX ?? xOffset(line: head.row, column: head.column)
         if row < 0 {
             target = TextPosition(row: 0, column: 0)
         } else if row > lastRow {

@@ -99,6 +99,7 @@ final class ViewerModel: CodeCanvasDelegate {
         self.container = container
         container.canvas.delegate = self
         container.canvas.codeFont = CodeFont.current(settings)
+        container.canvas.wrapsLines = settings.wrapLines
         container.onUserScroll = { [weak self] in self?.detachedFromFocus = true }
         container.show(document, mode: canvasMode, preserveScroll: false)
         container.canvas.showsRevertButtons = canRevertHunks
@@ -374,6 +375,17 @@ final class ViewerModel: CodeCanvasDelegate {
         load(request, line: nil, preserveScroll: true)
     }
 
+    func toggleWrap() {
+        settings.wrapLines.toggle()
+        settings.save()
+        guard let container else { return }
+        // The line at the top of the view stays there while the rows around it change height.
+        let line = container.canvas.currentLineNumber() - 1
+        container.canvas.wrapsLines = settings.wrapLines
+        container.updateDocumentSize()
+        container.scroll(toRow: container.canvas.row(forLine: line, side: .right), fraction: 0.3, animated: false)
+    }
+
     func changeFontSize(by delta: Double) {
         let size = min(28, max(9, settings.fontSize + delta))
         guard size != settings.fontSize else { return }
@@ -480,8 +492,7 @@ final class ViewerModel: CodeCanvasDelegate {
     private func revealMatch(_ match: SearchMatch) {
         guard let container else { return }
         let row = container.canvas.row(forLine: match.line, side: match.side)
-        let top = container.topRow
-        if row < top + 2 || row > top + container.visibleRowCount - 4 {
+        if !container.shows(row: row, above: 2, below: 4) {
             container.scroll(toRow: row, fraction: 0.4, animated: true)
         }
         detachedFromFocus = true

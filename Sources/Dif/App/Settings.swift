@@ -106,6 +106,8 @@ final class Settings {
     var terminalFontFamily: String?
     var unified: Bool
     var ignoreWhitespace: Bool
+    /// Soft-wrap long lines in the viewer instead of scrolling sideways.
+    var wrapLines: Bool
     var flatList: Bool
     var sidebarWidth: Double
     var listWidth: Double
@@ -132,6 +134,7 @@ final class Settings {
         terminalFontFamily = defaults.string(forKey: "terminalFontFamily").flatMap { $0.isEmpty ? nil : $0 }
         unified = defaults.bool(forKey: "unified")
         ignoreWhitespace = defaults.bool(forKey: "ignoreWhitespace")
+        wrapLines = defaults.bool(forKey: "wrapLines")
         flatList = defaults.bool(forKey: "flatList")
         let sidebar = defaults.object(forKey: "sidebarWidth") as? Double ?? 240
         sidebarWidth = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, sidebar))
@@ -155,6 +158,7 @@ final class Settings {
         defaults.set(terminalFontFamily, forKey: "terminalFontFamily")
         defaults.set(unified, forKey: "unified")
         defaults.set(ignoreWhitespace, forKey: "ignoreWhitespace")
+        defaults.set(wrapLines, forKey: "wrapLines")
         defaults.set(flatList, forKey: "flatList")
         defaults.set(sidebarWidth, forKey: "sidebarWidth")
         defaults.set(listWidth, forKey: "listWidth")
