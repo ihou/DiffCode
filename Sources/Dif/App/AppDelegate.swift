@@ -56,11 +56,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The quit is called off and asked about in the window; agreeing quits again. Not `.terminateLater`: that
     /// waits for the answer in a nested event loop, and when the quit came from code already running on the
     /// main queue, nothing queued behind it (the question's own focus and updates among them) could run.
+    private var waitingForRemoteSave = false
+    private var remoteSaveFailedAtQuit = false
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A restart that has to ask first goes ahead only on a yes: a no calls it off along with the quit.
         let restarting = relaunchAfterQuit
         // Typing not yet written goes to the file; if it cannot (or could not, in a file left since), ask rather than lose it.
         let viewer = store.viewer
+        if !quitConfirmed, !remoteSaveFailedAtQuit, viewer.editor?.root.isSSH == true, viewer.isDirty || viewer.remoteSave != nil {
+            if !waitingForRemoteSave {
+                waitingForRemoteSave = true
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.remoteSaveFailedAtQuit = !(await viewer.flushEdits())
+                    self.waitingForRemoteSave = false
+                    NSApp.terminate(nil)
+                }
+            }
+            return .terminateCancel
+        }
+        remoteSaveFailedAtQuit = false
         var unsaved = viewer.unsavedTexts.map { DialogRequest.Item(title: $0.name, symbol: "doc.text") }
         if !quitConfirmed, !viewer.saveEdits(), let path = viewer.request?.path {
             unsaved.insert(DialogRequest.Item(title: (path as NSString).lastPathComponent, symbol: "doc.text"), at: 0)
@@ -390,7 +406,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let title = command.shortcutLabel.map { "\(command.title)    \($0)" } ?? command.title
             let item = ClosureMenuItem(title, key: key, modifiers: modifiers, handler: command.action)
-            item.enabledWhen = command.isEnabled
+            item.enabledWhen = { [weak self] in
+                if self?.store.currentProject?.isRemote == true {
+                    if ["file.reveal", "file.openInEditor", "project.openInEditor"].contains(command.id) { return false }
+                }
+                return command.isEnabled?() ?? true
+            }
             menu.addItem(item)
         }
         return menu

@@ -34,6 +34,7 @@ extension ViewerModel {
     private func blameTarget() -> (path: String, rev: String?)? {
         guard let request, let doc = document, case .text = doc.content, !isLoading else { return nil }
         switch request.source {
+        case .index: return nil
         case .file:
             return (request.path, nil)
         case .worktree:
@@ -70,13 +71,15 @@ extension ViewerModel {
             return
         }
         // Blame reads the file on disk, so what was typed goes there first.
-        if target.rev == nil, editor?.isDirty == true, !saveEdits() { return }
         if canvas.annotations == nil, let columns = annotationColumns {
             canvas.annotations = .placeholder(columns: columns, lineCount: doc.right.lines.count)
         }
         let edits = canvas.editCount
         isBlaming = true
         blameTask = Task { @MainActor [weak self] in
+            if target.rev == nil {
+                guard let self, await self.flushEdits(), !Task.isCancelled else { return }
+            }
             let started = CACurrentMediaTime()
             let blame = try? await Git.blame(target.path, rev: target.rev, in: request.root)
             guard let self, !Task.isCancelled, self.request == request, self.document === doc,

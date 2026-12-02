@@ -176,7 +176,7 @@ extension Git {
     ///   - lines: 0-based, as the file is on disk.
     static func headLines(of path: String, headPath: String, lines: ClosedRange<Int>, in dir: URL) async -> ClosedRange<Int>? {
         async let head = blob(rev: "HEAD", path: headPath, in: dir)
-        guard let new = try? Data(contentsOf: dir.appendingPathComponent(path)), let old = await head,
+        guard let new = try? await Files.read(dir.appendingPathComponent(path)), let old = await head,
               let hunks = await DiffLoader.computeHunks(old: old, new: new, ignoreWhitespace: false) else { return nil }
         return Hunk.oldLines(forNew: lines, in: hunks, oldCount: lineCount(of: old))
     }

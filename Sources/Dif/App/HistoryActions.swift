@@ -74,13 +74,14 @@ extension AppStore {
         let notCommitted = L("These lines are not committed yet · no history", "这些行还没有提交过 · 没有历史")
         guard !countsInHead(request, side: selected.side) else {
             // The screen does not show these lines next to HEAD's, so git matches them up from the file on disk.
-            guard !isNewSinceHead(request.path, in: project), viewer.saveEdits() else {
+            guard !isNewSinceHead(request.path, in: project) else {
                 if isNewSinceHead(request.path, in: project) { showToast(notCommitted) }
                 return
             }
             let headPath = project.changes.first { $0.path == request.path }?.oldPath ?? request.path
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard await self.viewer.flushEdits() else { return }
                 guard let lines = await Git.headLines(of: request.path, headPath: headPath, lines: selected.range, in: project.url) else {
                     self.showToast(notCommitted)
                     return
@@ -101,6 +102,7 @@ extension AppStore {
     /// commits after that one too.
     func countsInHead(_ request: DiffRequest, side: Side) -> Bool {
         switch request.source {
+        case .index: return false
         case .file: return true
         case .worktree: return side == .right && !request.isAgainstHead
         case .commit: return false
@@ -134,6 +136,8 @@ extension AppStore {
     func historyFilter(for request: DiffRequest, lines: (side: Side, range: ClosedRange<Int>)?, in project: Project) -> HistoryFilter? {
         func oneBased(_ range: ClosedRange<Int>) -> ClosedRange<Int> { (range.lowerBound + 1)...(range.upperBound + 1) }
         switch request.source {
+        case .index:
+            return lines == nil ? HistoryFilter(path: request.oldPath ?? request.path, rev: "HEAD") : nil
         case .file, .worktree:
             if isNewSinceHead(request.path, in: project) || (request.kind == .untracked && !project.changes.contains { $0.path == request.path }) {
                 return nil
@@ -156,7 +160,7 @@ extension AppStore {
                     return parent.map { HistoryFilter(path: request.oldPath ?? request.path, rev: $0) }
                 }
                 // From HEAD while the file is still there under that name, which shows what came after too.
-                let exists = FileManager.default.fileExists(atPath: project.url.appendingPathComponent(request.path).path)
+                let exists = !project.isRemote && FileManager.default.fileExists(atPath: project.url.appendingPathComponent(request.path).path)
                 return HistoryFilter(path: request.path, rev: exists ? "HEAD" : hash)
             }
             if lines.side == .left {

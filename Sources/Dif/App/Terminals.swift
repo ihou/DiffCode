@@ -383,19 +383,34 @@ final class TerminalSession: Identifiable {
     var subtitle: String { title == processName ? "" : title }
 
     /// Launches the shell. Called once the view has its real size, so the first prompt is laid out for it.
+    private var askpass: SSHAskpass?
+
     func startIfNeeded() {
         guard !isStarted else { return }
         isStarted = true
         // SwiftTerm allocates every scrollback line up front, at the current width. Sizing the history
         // only now, when the width is final, avoids re-flowing thousands of empty lines on first layout.
         view.getTerminal().changeHistorySize(TerminalManager.scrollbackLines)
-        var isDirectory: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory) && isDirectory.boolValue
-        let start = exists ? directory.path : NSHomeDirectory()
-        // A leading dash in argv[0] is how a shell is told it is a login shell, which is what loads the user's PATH.
-        guard let pty = PTYProcess.spawn(executable: Shell.path, arguments: ["-" + Shell.name],
-                                         environment: Shell.environment(directory: start),
-                                         directory: start, size: view.windowSize) else {
+        let executable: String, arguments: [String], environment: [String], start: String
+        do {
+            if directory.isSSH {
+                let remote = try SSHRepository(url: directory)
+                executable = "/usr/bin/ssh"
+                arguments = ["ssh"] + remote.arguments.map { $0 == "-T" ? "-tt" : $0 } + ["cd " + SSHRepository.quote(remote.path) + " && exec \"${SHELL:-/bin/sh}\" -l"]
+                askpass = try remote.authentication?.credential.map(SSHAskpass.init)
+                environment = Shell.environment(directory: NSHomeDirectory()) + (askpass?.environment.map { $0.key + "=" + $0.value } ?? [])
+                start = NSHomeDirectory()
+            } else {
+                executable = Shell.path
+                arguments = ["-" + Shell.name]
+                var isDirectory: ObjCBool = false
+                start = FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory) && isDirectory.boolValue ? directory.path : NSHomeDirectory()
+                environment = Shell.environment(directory: start)
+            }
+        } catch { view.feed(text: error.localizedDescription + "\r\n"); couldNotStart(); return }
+        guard let pty = PTYProcess.spawn(executable: executable, arguments: arguments,
+                                         environment: environment, directory: start, size: view.windowSize) else {
+            askpass = nil
             couldNotStart()
             return
         }
@@ -420,6 +435,7 @@ final class TerminalSession: Identifiable {
         exitSource = nil
         guard !hasEnded else { return }
         hasEnded = true
+        askpass = nil
         var status: Int32 = 0
         let reaped = waitpid(pid, &status, WNOHANG) == pid
         pty?.close()
@@ -452,7 +468,7 @@ final class TerminalSession: Identifiable {
     func pollForeground() {
         view.refreshScroller()
         guard !hasEnded, let pty, let foreground = pty.foregroundGroup else { return }
-        let busy = foreground != pty.pid
+        let busy = directory.isSSH || foreground != pty.pid
         var buffer = [CChar](repeating: 0, count: 256)
         let length = proc_name(foreground, &buffer, UInt32(buffer.count))
         var name = length > 0 ? String(cString: buffer) : Shell.name
@@ -464,7 +480,7 @@ final class TerminalSession: Identifiable {
     /// True when closing would kill something the user started.
     var hasForegroundJob: Bool {
         guard !hasEnded, let pty, let foreground = pty.foregroundGroup else { return false }
-        return foreground != pty.pid
+        return directory.isSSH || foreground != pty.pid
     }
 
     private func rang() {
@@ -480,6 +496,7 @@ final class TerminalSession: Identifiable {
     func terminate() {
         guard !hasEnded else { return }
         hasEnded = true
+        askpass = nil
         exitSource?.cancel()
         exitSource = nil
         guard let pty else { return }

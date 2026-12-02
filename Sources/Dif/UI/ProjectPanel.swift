@@ -8,6 +8,7 @@ struct ProjectPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             tabs
+
             Rectangle().fill(Color.difHairline).frame(height: 1)
             switch project.tab {
             case .changes:
@@ -124,11 +125,19 @@ struct ChangesList: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let rows = ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
-                                   filter: project.filter, splitUnversioned: true)
+        let staging = project.commitMode == .staging
+        let rows = staging ? StagingTree.rows(status: project.status, flat: store.settings.flatList, collapsed: project.collapsed, filter: project.filter)
+            : ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
+                              filter: project.filter, splitUnversioned: true)
         let ticks = inclusion(for: rows)
         GeometryReader { proxy in
         VStack(spacing: 0) {
+            if !staging, !project.status.stagedChanges.isEmpty {
+                Text(L("\(project.status.stagedChanges.count) staged", "\(project.status.stagedChanges.count) 个已暂存"))
+                    .font(.ui(size: 10.5)).foregroundStyle(Color.difText3)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+            }
             if let operation = project.status.operation {
                 OperationBanner(project: project, operation: operation)
             }
@@ -155,8 +164,12 @@ struct ChangesList: View {
                              },
                              menu: { row in rowMenu(row) },
                              dragURLs: { row in project.existingURLs(store.editTargets(for: row, in: project)) }) { row, _, _ in
-                    ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: ticks[row.id],
-                                  onToggleInclusion: { toggleInclusion(row) }) { toggle(row) }
+                    ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: staging ? nil : ticks[row.id],
+                                  onToggleInclusion: { toggleInclusion(row) },
+                                  stagingSymbol: staging ? (row.id.hasPrefix("s:") ? "minus" : "plus") : nil,
+                                  stagingLoading: project.stagingQueue.rowIDs.contains(row.id),
+                                  stagingEnabled: project.canStage(row),
+                                  onStage: { store.stagingAction(row, in: project) }) { toggle(row) }
                 }
             }
             if !project.changes.isEmpty || project.amend {
@@ -165,6 +178,7 @@ struct ChangesList: View {
         }
         }
         .onChange(of: project.selectedChangeID) { _, _ in store.changeSelectionChanged(project) }
+        .onChange(of: project.commitMode) { _, _ in store.commitModeChanged(project) }
     }
 
     private func toggle(_ row: ChangeRow) {
@@ -218,7 +232,9 @@ struct ChangesList: View {
             store.deleteInContext()
             return true
         case 49: // Space ticks or unticks the selection for the commit, as in the IDE
-            store.toggleIncludedSelection(in: project)
+            if project.commitMode == .staging {
+                if let row { store.stagingAction(row, in: project) }
+            } else { store.toggleIncludedSelection(in: project) }
             return true
         default:
             return false
@@ -247,6 +263,13 @@ struct ChangesList: View {
 
     /// Built on the right-click (see `KeyboardList.menu`), rather than a SwiftUI menu kept on every row.
     private func rowMenu(_ row: ChangeRow) -> NSMenu {
+        if project.commitMode == .staging {
+            let menu = NSMenu()
+            let item = ClosureMenuItem(row.id.hasPrefix("s:") ? L("Unstage", "取消暂存") : L("Stage", "加入暂存区")) { store.stagingAction(row, in: project) }
+            item.isEnabled = project.canStage(row)
+            menu.addItem(item)
+            return menu
+        }
         let menu = NSMenu()
         if let file = row.file, file.kind == .conflicted {
             menu.addItem(ClosureMenuItem(L("Resolve…", "解决冲突…")) {
@@ -259,9 +282,9 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Take Incoming Version", "采用传入的版本")) { store.takeSide(.theirs, path: file.path, in: project) })
             menu.addItem(.separator())
             store.addOpenInEditorItem(to: menu, root: project.url, path: file.path)
-            menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+            if !project.isRemote { menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
-            })
+            }) }
             menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
             return menu
         }
@@ -276,9 +299,9 @@ struct ChangesList: View {
             menu.addItem(.separator())
             addEditItems(row, to: menu)
             store.addOpenInEditorItem(to: menu, root: project.url, path: file.path)
-            menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+            if !project.isRemote { menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
-            })
+            }) }
             menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
         } else {
             addEditItems(row, to: menu)
@@ -645,6 +668,11 @@ struct ChangeRowView: View {
     /// The commit tick; nil where there is nothing to commit (a commit's own file list).
     var inclusion: Inclusion? = nil
     var onToggleInclusion: () -> Void = {}
+    var stagingSymbol: String? = nil
+    var stagingLoading = false
+    var stagingEnabled = true
+    var onStage: () -> Void = {}
+    @State private var hovering = false
     var onToggle: () -> Void
 
     var body: some View {
@@ -658,6 +686,7 @@ struct ChangeRowView: View {
                 Text(count == 1 ? L("1 file", "1 个文件") : L("\(count) files", "\(count) 个文件"))
                     .font(.ui(size: 11)).foregroundStyle(Color.difText3)
                 Spacer(minLength: 0)
+                if stagingSymbol != nil { actionSlot }
             case .directory(let name, let count):
                 chevron
                 tick
@@ -665,6 +694,7 @@ struct ChangeRowView: View {
                 Text(name).font(.ui(size: 12.5)).foregroundStyle(Color.difText2).lineLimit(1).truncationMode(.head)
                 Text("\(count)").font(.ui(size: 10.5)).foregroundStyle(Color.difText3)
                 Spacer(minLength: 0)
+                if stagingSymbol != nil { actionSlot }
             case .file(let change):
                 Spacer().frame(width: UI.s(12))
                 tick
@@ -681,14 +711,32 @@ struct ChangeRowView: View {
                 }
                 Spacer(minLength: 4)
                 StatBadge(additions: change.additions, deletions: change.deletions, size: 10.5)
-                Text(change.kind.letter)
-                    .font(.ui(size: 10.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.status(change.kind))
-                    .frame(width: UI.s(14))
+                actionSlot
             }
         }
+        .onHover { hovering = $0 }
         .padding(.trailing, 14)
         .help(helpText)
+    }
+
+    private var actionSlot: some View {
+        ZStack {
+            if stagingLoading {
+                ProgressView().controlSize(.mini)
+                    .help(L("Updating staging area…", "正在更新暂存区…"))
+                    .accessibilityLabel(L("Updating staging area", "正在更新暂存区"))
+            } else if let symbol = stagingSymbol, hovering {
+                Button(action: onStage) {
+                    Image(systemName: symbol).font(.ui(size: 11, weight: .bold))
+                        .frame(width: UI.s(14), height: UI.s(18)).contentShape(Rectangle())
+                }
+                    .buttonStyle(.plain).disabled(!stagingEnabled)
+                    .help(symbol == "plus" ? L("Stage changes", "加入暂存区") : L("Unstage changes", "取消暂存"))
+                    .accessibilityLabel(symbol == "plus" ? L("Stage changes", "加入暂存区") : L("Unstage changes", "取消暂存"))
+            } else if let change = row.file {
+                Text(change.kind.letter).font(.ui(size: 10.5, weight: .bold, design: .rounded)).foregroundStyle(Color.status(change.kind))
+            }
+        }.frame(width: UI.s(14), height: UI.s(18))
     }
 
     private var helpText: String {

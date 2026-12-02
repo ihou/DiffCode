@@ -37,13 +37,15 @@ extension WorkingTree {
         }
         let untracked = changes.filter { $0.kind == .untracked }.map(\.path)
 
-        let directory = try makeBackupDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try await Files.directory(in: root)
+        var completed = false
+        // On an interrupted SSH write, keep the alternate index/message for recovery.
+        defer { if root.isFileURL || completed { Files.discard(directory) } }
         let messageFile = directory.appendingPathComponent("message")
         let pathsFile = directory.appendingPathComponent("paths")
-        try Data((text + "\n").utf8).write(to: messageFile)
+        try await Files.write(Data((text + "\n").utf8), to: messageFile)
         // NUL-separated, so any file name is passed exactly; no command line is long enough to matter.
-        try Data(Array(paths.joined(separator: "\0").utf8) + [0]).write(to: pathsFile)
+        try await Files.write(Data(Array(paths.joined(separator: "\0").utf8) + [0]), to: pathsFile)
 
         try await git(["add"], paths: untracked, in: root)
         do {
@@ -53,12 +55,15 @@ extension WorkingTree {
             if !paths.isEmpty { args += ["--pathspec-from-file=\(pathsFile.path)", "--pathspec-file-nul"] }
             _ = try await Git.run(args, in: root)
         } catch {
-            try? await git(["rm", "--cached", "-q", "--ignore-unmatch"], paths: untracked, in: root)
+            if root.isFileURL || ((error as? Git.Failure).map { $0.status != 255 } ?? false) {
+                try? await git(["rm", "--cached", "-q", "--ignore-unmatch"], paths: untracked, in: root)
+            }
             throw error
         }
         let hash = try await Git.runString(["rev-parse", "HEAD"], in: root).trimmingCharacters(in: .whitespacesAndNewlines)
         let line = try await Git.runString(["rev-list", "--parents", "-n", "1", hash], in: root)
         let isRoot = line.split(separator: " ").count <= 1
+        completed = true
         return CommitResult(hash: hash, isRoot: isRoot, fileCount: changes.count, message: text, amended: amended)
     }
 
@@ -105,10 +110,12 @@ extension WorkingTree {
         }
         let partialPaths = contents.map(\.path)
 
-        let directory = try makeBackupDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try await Files.directory(in: root)
+        var completed = false
+        // On an interrupted SSH write, keep the alternate index/message for recovery.
+        defer { if root.isFileURL || completed { Files.discard(directory) } }
         let messageFile = directory.appendingPathComponent("message")
-        try Data((text + "\n").utf8).write(to: messageFile)
+        try await Files.write(Data((text + "\n").utf8), to: messageFile)
         let index = directory.appendingPathComponent("index")
         let environment = ["GIT_INDEX_FILE": index.path]
 
@@ -121,14 +128,14 @@ extension WorkingTree {
             var started = false
             if let real = try? await Git.runString(["rev-parse", "--git-path", "index"], in: root) {
                 let name = real.trimmingCharacters(in: .newlines)
-                let url = name.hasPrefix("/") ? URL(fileURLWithPath: name) : root.appendingPathComponent(name)
-                if (try? FileManager.default.copyItem(at: url, to: index)) != nil,
+                let url = name.hasPrefix("/") ? root.repositoryURL(path: name) : root.appendingPathComponent(name)
+                if (try? await Files.copy(url, to: index)) != nil,
                    (try? await Git.run(["read-tree", "-m", "HEAD"], in: root, environment: environment)) != nil {
                     started = true
                 }
             }
             if !started {
-                try? FileManager.default.removeItem(at: index)
+                try? await Files.remove(index)
                 _ = try await Git.run(["read-tree", "HEAD"], in: root, environment: environment)
             }
         }
@@ -144,7 +151,7 @@ extension WorkingTree {
                                          "“\((item.path as NSString).lastPathComponent)”只能整个提交。"))
             }
             let file = directory.appendingPathComponent("part\(number)")
-            try item.data.write(to: file)
+            try await Files.write(item.data, to: file)
             // `--path`: the content goes through the file's filters (line endings) the way `git add` would take it.
             let hash = try await Git.runString(["hash-object", "-w", "--path=\(item.path)", file.path], in: root)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,6 +170,7 @@ extension WorkingTree {
             let line = try await Git.runString(["rev-list", "--parents", "-n", "1", hash], in: root)
             isRoot = line.split(separator: " ").count <= 1
         }
+        completed = true
         return CommitResult(hash: hash, isRoot: isRoot, fileCount: whole.count + partial.count, message: text, amended: amended)
     }
 
@@ -193,14 +201,17 @@ extension WorkingTree {
             paths.append(change.path)
             if change.kind == .renamed, let old = change.oldPath { paths.append(old) }
         }
-        let directory = try makeBackupDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try await Files.directory(in: root)
+        var completed = false
+        // On an interrupted SSH write, keep the alternate index/message for recovery.
+        defer { if root.isFileURL || completed { Files.discard(directory) } }
         let messageFile = directory.appendingPathComponent("message")
-        try Data((text + "\n").utf8).write(to: messageFile)
+        try await Files.write(Data((text + "\n").utf8), to: messageFile)
         // `-A` also takes a ticked file's deletion.
         try await git(["add", "-A"], paths: paths, in: root)
         _ = try await Git.run(["commit", "--quiet", "--file=\(messageFile.path)"], in: root)
         let hash = try await Git.runString(["rev-parse", "HEAD"], in: root).trimmingCharacters(in: .whitespacesAndNewlines)
+        completed = true
         return CommitResult(hash: hash, isRoot: false, fileCount: changes.count, message: text)
     }
 
@@ -265,10 +276,7 @@ extension WorkingTree {
         }
         if hasNew {
             let url = root.appendingPathComponent(change.path)
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  attributes[.type] as? FileAttributeType == .typeRegular, let data = try? Data(contentsOf: url) else {
-                throw Failure(message: L("“\(change.name)” can only be committed whole.", "“\(change.name)”只能整个提交。"))
-            }
+            let data = try await Files.read(url)
             new = data
         }
         if HunkPatch.isUTF16(old) || HunkPatch.isUTF16(new) {

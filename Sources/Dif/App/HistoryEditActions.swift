@@ -14,7 +14,6 @@ extension AppStore {
 
     /// Puts the branch back where a cherry-pick, revert, reset, merge or rebase made here found it.
     func undo(_ move: HeadMove, in project: Project) {
-        guard viewer.saveEdits() else { return }
         runActivity(L("Undoing…", "正在撤销…"), in: project) { [weak self] in
             do {
                 try await Git.undoHeadMove(move, in: project.url)
@@ -39,7 +38,7 @@ extension AppStore {
             showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
             return false
         }
-        return viewer.saveEdits()
+        return true
     }
 
     /// After a cherry-pick, revert, merge or rebase failed: it stopped at conflicts (and waits in the banner), local
@@ -47,7 +46,7 @@ extension AppStore {
     /// - Parameter retry: does it again with the local changes put aside and back (`--autostash`).
     private func reportStop(of operation: RepoOperation, _ error: Error, in project: Project, retry: (() -> Void)? = nil) async {
         let message = (error as? Git.Failure)?.message ?? ""
-        if let directory = project.gitDirectory, Git.operation(in: directory) != nil {
+        if let directory = project.gitDirectory, (try? await Git.operationAt(directory)) != nil {
             let clashes = (try? await Git.runString(["diff", "--name-only", "--diff-filter=U"], in: project.url)) ?? ""
             if !clashes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let title: String
@@ -100,7 +99,6 @@ extension AppStore {
     /// Asks first when that throws away changes (conflict resolutions).
     func skipOperation(in project: Project? = nil, confirmed: Bool = false) {
         guard let project = project ?? currentProject, let operation = project.status.operation, operation != .merge else { return }
-        guard viewer.saveEdits() else { return }
         if !confirmed, !project.status.changes.isEmpty {
             var request = DialogRequest(style: .destructive, symbol: "forward.end",
                                         title: L("Skip this commit?", "跳过这个提交？"),

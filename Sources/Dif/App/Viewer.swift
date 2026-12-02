@@ -148,6 +148,7 @@ final class ViewerModel: CodeCanvasDelegate {
     func reloadIfStale(base: String?) {
         guard let request, !isLoading else { return }
         if case .commit = request.source { return }
+        if request.root.isSSH { if editor?.isDirty != true && remoteSave == nil { reload() }; return }
         let current = Self.signature(for: request, base: base)
         guard current != signature else { return }
         guard let editor, document === editor.document else { reload(); return }
@@ -178,6 +179,15 @@ final class ViewerModel: CodeCanvasDelegate {
     }
 
     func clear() {
+        if editor?.root.isSSH == true, editor?.isDirty == true {
+            loadTask?.cancel()
+            loadTask = Task { @MainActor [weak self] in
+                guard let self, await self.flushEdits(), !Task.isCancelled else { return }
+                self.loadTask = nil
+                self.clear()
+            }
+            return
+        }
         saveEdits()
         loadTask?.cancel()
         blameTask?.cancel()
@@ -195,12 +205,22 @@ final class ViewerModel: CodeCanvasDelegate {
         onDocumentChanged?()
     }
 
+    var remoteSave: Task<Bool, Never>?
     private(set) var baseStamp: String?
 
     func setBaseStamp(_ stamp: String?) { baseStamp = stamp }
 
     private func load(_ request: DiffRequest, line: Int?, preserveScroll: Bool) {
-        // Leaving the text, or reading it again: what was typed goes to the file first.
+        // Remote saves must complete before replacing the editing session.
+        if editor?.root.isSSH == true, editor?.isDirty == true {
+            loadTask?.cancel()
+            loadTask = Task { @MainActor [weak self] in
+                guard let self, await self.flushEdits(), !Task.isCancelled else { return }
+                self.loadTask = nil
+                self.load(request, line: line, preserveScroll: preserveScroll)
+            }
+            return
+        }
         saveEdits()
         self.request = request
         pendingLine = line
@@ -217,6 +237,10 @@ final class ViewerModel: CodeCanvasDelegate {
     }
 
     private func apply(_ doc: DiffDocument, preserveScroll: Bool) {
+        if editor?.root.isSSH == true, editor?.isDirty == true, let request {
+            load(request, line: pendingLine, preserveScroll: preserveScroll)
+            return
+        }
         // Typing that went on while this was loading.
         var caret: EditorSession.Selection?
         if let previous = editor, let request {
@@ -284,6 +308,7 @@ final class ViewerModel: CodeCanvasDelegate {
     }
 
     static func signature(for request: DiffRequest, base: String?) -> String {
+        guard request.root.isFileURL else { return base ?? "" }
         let url = request.root.appendingPathComponent(request.path)
         let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         return "\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(values?.fileSize ?? -1)|\(base ?? "")"

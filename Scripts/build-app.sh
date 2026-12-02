@@ -46,8 +46,8 @@ esac
 load_defaults "$ROOT/release/version.env"
 [ "$EDITION" = direct ] && load_defaults "$ROOT/release/macos/AppInfo.local.env"
 
-NAME="DiffCode"
-BUNDLE_ID="com.nanshanbei.DiffCode"
+NAME="${APP_NAME:-DiffCode}"
+BUNDLE_ID="${BUNDLE_ID:-com.nanshanbei.DiffCode}"
 VERSION="${VERSION:-${MARKETING_VERSION:-0.1.0}}"
 BUILD="${BUILD_NUMBER:-1}"
 OUTPUT_DIR="${OUTPUT_DIR:-$DEFAULT_OUTPUT}"

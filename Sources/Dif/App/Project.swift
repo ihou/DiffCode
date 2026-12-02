@@ -55,6 +55,9 @@ struct Comparison: Equatable {
 final class Project: Identifiable {
     let id = UUID()
     let url: URL
+    var key: String { url.repositoryKey }
+    var isRemote: Bool { url.isSSH }
+    var locationLabel: String { isRemote ? url.repositoryKey : url.path }
     var name: String
 
     var status = RepoStatus()
@@ -107,7 +110,10 @@ final class Project: Identifiable {
 
     // Branches and remotes
     /// What is running against the repository's branches or remotes, shown by the branch: "Pushing…".
-    var activity: String?
+    var activity: String? {
+        didSet { if activity == nil { stagingQueue = StagingQueue() } }
+    }
+    var stagingQueue = StagingQueue()
     /// A network operation, which can be stopped; a checkout runs to its end.
     var activityCancellable = false
     @ObservationIgnored var activityTask: Task<Void, Never>?
@@ -167,6 +173,9 @@ final class Project: Identifiable {
     var compareError: String?
 
     @ObservationIgnored private var watcher: FileWatcher?
+    @ObservationIgnored private var polling: Task<Void, Never>?
+    @ObservationIgnored var discoveringWorktrees = false
+    @ObservationIgnored var discoveredWorktreesAt = Date.distantPast
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshQueued = false
     @ObservationIgnored private var refreshScheduled = false
@@ -194,9 +203,17 @@ final class Project: Identifiable {
     static let logPageSize = 200
 
     init(url: URL) {
-        self.url = url.standardizedFileURL
+        self.url = url.isFileURL ? url.standardizedFileURL : url
         self.name = url.lastPathComponent
+        self.commitModeOverride = UserDefaults.standard.string(forKey: "commitMode." + url.repositoryKey).flatMap(CommitMode.init(rawValue:))
     }
+
+    @ObservationIgnored var defaultCommitMode: () -> CommitMode = { .selection }
+    var commitModeOverride: CommitMode? {
+        didSet { UserDefaults.standard.set(commitModeOverride?.rawValue, forKey: "commitMode." + key) }
+    }
+    var commitMode: CommitMode { commitModeOverride ?? defaultCommitMode() }
+    var commitChanges: [FileChange] { commitMode == .staging ? status.stagedChanges : includedChanges }
 
     var changes: [FileChange] { status.changes }
 
@@ -215,7 +232,8 @@ final class Project: Identifiable {
 
     /// The files of `changes` that are on disk, to drag out of the window.
     func existingURLs(_ changes: [FileChange]) -> [URL] {
-        changes.compactMap { change in
+        guard !isRemote else { return [] }
+        return changes.compactMap { change in
             guard change.kind != .deleted else { return nil }
             let url = url.appendingPathComponent(change.path)
             return FileManager.default.fileExists(atPath: url.path) ? url : nil
@@ -250,6 +268,18 @@ final class Project: Identifiable {
     // MARK: Watching and refresh
 
     func startWatching() {
+        if isRemote {
+            guard polling == nil, !isDormant else { return }
+            polling = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                    guard let self else { return }
+                    if self.isVisibleProvider() { self.invalidateFiles(); self.refresh() }
+                    else { self.needsRefreshWhenVisible = true }
+                }
+            }
+            return
+        }
         guard watcher == nil, !needsAccess, !isDormant else { return }
         watcher = FileWatcher(root: url) { [weak self] _, gitStateChanged in
             let project = self
@@ -263,6 +293,8 @@ final class Project: Identifiable {
     }
 
     func stopWatching() {
+        polling?.cancel()
+        polling = nil
         watcher?.stop()
         watcher = nil
     }
@@ -285,7 +317,8 @@ final class Project: Identifiable {
         }
     }
 
-    func refresh() {
+    func refresh(force: Bool = false) {
+        if stagingQueue.isRunning, !force { return }
         guard !needsAccess, !isDormant else { return }
         if refreshTask != nil {
             refreshQueued = true
@@ -301,12 +334,15 @@ final class Project: Identifiable {
                 // A merge that stopped for conflicts has its commit message ready; it goes in the box, as in the IDE.
                 if fresh.operation == .merge, self.status.operation != .merge,
                    self.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   let directory = self.gitDirectory, let prepared = Git.preparedMessage(in: directory) {
+                   let directory = self.gitDirectory, let prepared = await Git.preparedMessageAt(directory) {
                     self.commitMessage = prepared
                     self.prefilledMessage = prepared
                 } else if fresh.operation != .merge, let prefilled = self.prefilledMessage {
                     if self.commitMessage == prefilled { self.commitMessage = "" }
                     self.prefilledMessage = nil
+                }
+                if self.isRemote, fresh.headOID != self.status.headOID || fresh.branch != self.status.branch {
+                    self.logStale = true
                 }
                 if fresh != self.status { self.status = fresh }
                 // Ticks of files that are no longer changed mean nothing, and must not come back if the file changes again.
@@ -338,6 +374,13 @@ final class Project: Identifiable {
                 self.scheduleRefresh()
             }
         }
+    }
+
+    /// Wait for a fresh status after a mutation, including when an older refresh was in flight.
+    func refreshAndWait() async {
+        if let running = refreshTask { await running.value }
+        refresh(force: true)
+        await refreshTask?.value
     }
 
     // MARK: Requests

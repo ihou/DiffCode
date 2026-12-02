@@ -191,6 +191,19 @@ final class EditorSessionTests: XCTestCase {
         session.replace(from: position, to: position, with: text, kind: .typing, selection: (position, position)).end
     }
 
+    func testUploadCompletionDoesNotMarkLaterTypingSaved() throws {
+        let editor = try session("a\n")
+        _ = type(editor, "b", at: p(0, 1))
+        let version = editor.version
+        let uploaded = try XCTUnwrap(editor.encoded())
+        _ = type(editor, "c", at: p(0, 2))
+        editor.didWrite(uploaded, version: version)
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertEqual(editor.diskFingerprint, TextCodec.fingerprint(uploaded))
+        editor.didWrite(try XCTUnwrap(editor.encoded()), version: editor.version)
+        XCTAssertFalse(editor.isDirty)
+    }
+
     func testTypingIsOneUndoStepAndRedoBringsItBack() throws {
         let s = try session("hello\nworld\n")
         var caret = p(0, 5)
@@ -380,5 +393,22 @@ final class WorkingTreeDiffTests: XCTestCase {
         XCTAssertNotEqual(lineEndings, identical)
         XCTAssertNil(DiffLoader.note(hunks: [Hunk(leftStart: 0, leftCount: 1, rightStart: 0, rightCount: 1)],
                                      old: Data("a\n".utf8), new: Data("b\n".utf8), ignoreWhitespace: false))
+    }
+}
+
+final class FileAccessTests: XCTestCase {
+    func testEditableReadRejectsSymbolicLink() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("target"), link = root.appendingPathComponent("link")
+        try Data("unchanged".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        do {
+            _ = try await Files.read(link)
+            XCTFail("An editable read must not follow a symbolic link")
+        } catch {}
+        let data = try await Files.read(target)
+        XCTAssertEqual(data, Data("unchanged".utf8))
     }
 }

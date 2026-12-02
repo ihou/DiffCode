@@ -164,6 +164,9 @@ enum Git {
     /// - Parameter environment: added to git's usual environment (`GIT_INDEX_FILE`, `GIT_EDITOR`).
     static func run(_ args: [String], in dir: URL, okStatuses: Set<Int32> = [0],
                     environment extra: [String: String] = [:]) async throws -> Data {
+        if !dir.isFileURL {
+            return try await SSHRepository(url: dir).git(args, okStatuses: okStatuses, environment: extra)
+        }
         let box = ProcessBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
@@ -214,6 +217,11 @@ enum Git {
     /// Streams stdout in chunks, one after another on a background thread. Return `false` from `onChunk` to stop
     /// early (the process is terminated).
     static func stream(_ args: [String], in dir: URL, onChunk: @escaping @Sendable (Data) -> Bool) async throws {
+        if !dir.isFileURL {
+            let data = try await SSHRepository(url: dir).git(args, okStatuses: [0, 1])
+            _ = onChunk(data)
+            return
+        }
         let box = ProcessBox()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -248,7 +256,7 @@ enum Git {
     static func repositoryRoot(for url: URL) async -> URL? {
         guard let out = try? await runString(["rev-parse", "--show-toplevel"], in: url) else { return nil }
         let path = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.isEmpty ? nil : URL(fileURLWithPath: path)
+        return path.isEmpty ? nil : url.repositoryURL(path: path)
     }
 
     /// Why git would not take a folder as a repository, when the reason is not just that there is none.
@@ -299,8 +307,16 @@ enum Git {
     }
 
     static func parseWorktrees(_ text: String) -> [Worktree] {
+        parseWorktreeFields(text.split(separator: "\n", omittingEmptySubsequences: true))
+    }
+
+    static func parseWorktreesNUL(_ text: String) -> [Worktree] {
+        parseWorktreeFields(text.split(separator: "\0", omittingEmptySubsequences: true))
+    }
+
+    private static func parseWorktreeFields(_ fields: [Substring]) -> [Worktree] {
         var list: [Worktree] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        for line in fields {
             if line.hasPrefix("worktree ") {
                 list.append(Worktree(path: String(line.dropFirst("worktree ".count))))
             } else if !list.isEmpty {
@@ -434,6 +450,8 @@ struct RepoStatus: Equatable {
     var behind = 0
     var isInitial = false
     var changes: [FileChange] = []
+    var stagedChanges: [FileChange] = []
+    var unstagedChanges: [FileChange] = []
     /// A merge, rebase, cherry-pick or revert that stopped for the user.
     var operation: RepoOperation?
 
@@ -446,7 +464,7 @@ extension Git {
     static func status(in dir: URL, gitDirectory: URL? = nil) async throws -> RepoStatus {
         let data = try await run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], in: dir)
         var status = parseStatus(data)
-        if let gitDirectory { status.operation = operation(in: gitDirectory) }
+        if let gitDirectory { status.operation = try await operationAt(gitDirectory) }
         if !status.changes.isEmpty {
             await applyNumstat(to: &status, in: dir)
         }
@@ -457,6 +475,21 @@ extension Git {
     static func parseStatus(_ data: Data) -> RepoStatus {
         var status = RepoStatus()
         let tokens = data.split(separator: 0, omittingEmptySubsequences: true).map { String(decoding: $0, as: UTF8.self) }
+        func appendSides(_ file: FileChange, xy: String) {
+            let codes = Array(xy)
+            guard codes.count == 2 else { return }
+            for (index, code) in codes.enumerated() where code != "." {
+                var side = file
+                switch code {
+                case "A", "C": side.kind = .added; side.oldPath = nil
+                case "D": side.kind = .deleted; side.oldPath = nil
+                case "R": side.kind = .renamed
+                default: side.kind = .modified; side.oldPath = nil
+                }
+                if index == 0 { status.stagedChanges.append(side) }
+                else { status.unstagedChanges.append(side) }
+            }
+        }
         var i = 0
         while i < tokens.count {
             let token = tokens[i]
@@ -484,7 +517,9 @@ extension Git {
                 // 1 XY sub mH mI mW hH hI path
                 let f = token.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false).map(String.init)
                 guard f.count == 9 else { continue }
-                status.changes.append(FileChange(path: f[8], oldPath: nil, kind: kind(xy: f[1]), isSubmodule: f[2].hasPrefix("S")))
+                let file = FileChange(path: f[8], oldPath: nil, kind: kind(xy: f[1]), isSubmodule: f[2].hasPrefix("S"))
+                status.changes.append(file)
+                appendSides(file, xy: f[1])
             case "2":
                 // 2 XY sub mH mI mW hH hI Xscore path <NUL> origPath
                 let f = token.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false).map(String.init)
@@ -495,14 +530,20 @@ extension Git {
                 var old = orig
                 // A copy leaves the source in place, so present it as a plain addition.
                 if f[8].hasPrefix("C") { k = .added; old = nil } else if k == .modified { k = .renamed }
-                status.changes.append(FileChange(path: f[9], oldPath: old, kind: k, isSubmodule: f[2].hasPrefix("S")))
+                let file = FileChange(path: f[9], oldPath: old, kind: k, isSubmodule: f[2].hasPrefix("S"))
+                status.changes.append(file)
+                appendSides(file, xy: f[1])
             case "u":
                 // u XY sub m1 m2 m3 mW h1 h2 h3 path
                 let f = token.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false).map(String.init)
                 guard f.count == 11 else { continue }
-                status.changes.append(FileChange(path: f[10], oldPath: nil, kind: .conflicted))
+                let file = FileChange(path: f[10], oldPath: nil, kind: .conflicted)
+                status.changes.append(file)
+                status.unstagedChanges.append(file)
             case "?":
-                status.changes.append(FileChange(path: String(token.dropFirst(2)), oldPath: nil, kind: .untracked))
+                let file = FileChange(path: String(token.dropFirst(2)), oldPath: nil, kind: .untracked)
+                status.changes.append(file)
+                status.unstagedChanges.append(file)
             default:
                 break
             }
@@ -536,10 +577,26 @@ extension Git {
             if let s = stats[change.path] {
                 status.changes[idx].additions = s.0
                 status.changes[idx].deletions = s.1
-            } else if change.kind == .untracked, let lines = lineCount(root.appendingPathComponent(change.path)) {
+            } else if dir.isFileURL, change.kind == .untracked, let lines = lineCount(root.appendingPathComponent(change.path)) {
                 // Untracked files are invisible to `git diff`; their lines are counted directly.
                 status.changes[idx].additions = lines
                 status.changes[idx].deletions = 0
+            }
+        }
+        if !status.stagedChanges.isEmpty {
+            let data = try? await run(["diff", "--cached", "--numstat", "-z", "-M"], in: dir)
+            let stats = data.map(parseNumstat) ?? [:]
+            for i in status.stagedChanges.indices {
+                status.stagedChanges[i].additions = stats[status.stagedChanges[i].path]?.0
+                status.stagedChanges[i].deletions = stats[status.stagedChanges[i].path]?.1
+            }
+        }
+        if !status.unstagedChanges.isEmpty {
+            let data = try? await run(["diff", "--numstat", "-z", "-M"], in: dir)
+            let stats = data.map(parseNumstat) ?? [:]
+            for i in status.unstagedChanges.indices {
+                status.unstagedChanges[i].additions = stats[status.unstagedChanges[i].path]?.0
+                status.unstagedChanges[i].deletions = stats[status.unstagedChanges[i].path]?.1
             }
         }
     }

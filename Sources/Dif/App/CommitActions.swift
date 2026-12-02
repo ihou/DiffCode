@@ -70,7 +70,7 @@ extension AppStore {
     /// Commits the ticked files with the message typed below the list.
     /// - Parameter thenPush: Commit and Push: the push dialog follows a commit that went through.
     func commitCurrent(thenPush: Bool = false) {
-        guard let project = currentProject, !project.isCommitting else { return }
+        guard let project = currentProject, !project.isCommitting, project.activity == nil else { return }
         if let operation = project.status.operation {
             guard operation == .merge else {
                 showToast(L("A \(operation.command) is in progress · Continue it above the list", "正在进行 \(operation.command) · 请用列表上方的“继续”"))
@@ -84,7 +84,7 @@ extension AppStore {
             return
         }
         let message = project.commitMessage
-        let targets = project.includedChanges
+        let targets = project.commitChanges
         let amend = project.amend
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast(L("Write a commit message first", "先写提交说明"))
@@ -92,13 +92,13 @@ extension AppStore {
             return
         }
         guard !targets.isEmpty || amend else {
-            showToast(L("Tick the files to commit", "先勾选要提交的文件"))
+            showToast(project.commitMode == .staging ? L("Stage changes first", "请先暂存修改") : L("Tick the files to commit", "先勾选要提交的文件"))
             return
         }
         // What was just typed is part of what gets committed.
-        guard viewer.saveEdits() else { return }
         // Files with lines left out go in part; the rest as they are.
-        let partial = targets.compactMap { change in
+        let mode = project.commitMode
+        let partial = (mode == .staging ? [] : targets).compactMap { change in
             project.excludedLines[change.path].flatMap { $0.isEmpty ? nil : WorkingTree.PartialFile(change: change, excluded: $0) }
         }
         let whole = targets.filter { project.excludedLines[$0.path]?.isEmpty != false }
@@ -106,8 +106,11 @@ extension AppStore {
         Task { @MainActor [weak self, weak project] in
             guard let self, let project else { return }
             defer { project.isCommitting = false }
+            guard await self.viewer.flushEdits() else { return }
             do {
-                let result = partial.isEmpty
+                let result = mode == .staging
+                    ? try await WorkingTree.commitIndex(message: message, amend: amend, in: project.url)
+                    : partial.isEmpty
                     ? try await WorkingTree.commit(message: message, changes: targets, amend: amend, in: project.url)
                     : try await WorkingTree.commit(message: message, whole: whole, partial: partial, amend: amend, in: project.url)
                 project.lastCommit = result
@@ -153,14 +156,14 @@ extension AppStore {
             focusCommitMessage()
             return
         }
-        guard viewer.saveEdits() else { return }
-        let targets = project.includedChanges
+        let targets = project.commitChanges
         project.isCommitting = true
         Task { @MainActor [weak self, weak project] in
             guard let self, let project else { return }
             defer { project.isCommitting = false }
+            guard await self.viewer.flushEdits() else { return }
             do {
-                let result = try await WorkingTree.commitMerge(message: message, adding: targets, in: project.url)
+                let result = try await WorkingTree.commitMerge(message: message, adding: project.commitMode == .staging ? [] : targets, in: project.url)
                 // Undoing a merge commit would not bring the merge back, only its changes: not offered.
                 project.lastCommit = nil
                 // Lines picked before the merge were picked against the old HEAD.
@@ -214,6 +217,7 @@ extension AppStore {
 
     /// Space in the Changes list: ticks or unticks the selected files, all the same way.
     func toggleIncludedSelection(in project: Project) {
+        guard project.commitMode == .selection else { return }
         let targets = selectedChanges(in: project)
         guard !targets.isEmpty else { return }
         project.setIncluded(!targets.allSatisfy { project.inclusion($0) == .on }, targets)

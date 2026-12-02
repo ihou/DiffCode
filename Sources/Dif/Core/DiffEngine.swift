@@ -545,6 +545,7 @@ struct DiffRequest: Equatable {
     enum Source: Equatable {
         /// `base` (normally HEAD) against the working tree.
         case worktree(base: String)
+        case index(base: String)
         /// A commit against its first parent (nil parent means a root commit).
         case commit(hash: String, parent: String?)
         /// A plain file from the working tree, no comparison.
@@ -584,7 +585,27 @@ enum DiffLoader {
 
     static func load(_ request: DiffRequest) async -> DiffDocument {
         let started = DispatchTime.now()
-        let doc = await build(request)
+        let doc: DiffDocument
+        if request.root.isSSH {
+            do {
+                let repository = try SSHRepository(url: request.root)
+                let snapshot: Snapshot
+                switch request.source {
+                case .index(let base):
+                    let old = request.kind == .added ? nil : try await repository.git(["cat-file", "blob", base + ":" + (request.oldPath ?? request.path)])
+                    let new = request.kind == .deleted ? nil : try await repository.git(["cat-file", "blob", ":" + request.path])
+                    snapshot = Snapshot(old: old, new: new)
+                case .file: snapshot = Snapshot(old: nil, new: try await repository.readFile(request.path))
+                case .worktree(let base):
+                    snapshot = try await repository.snapshot(FileChange(path: request.path, oldPath: request.oldPath, kind: request.kind ?? .modified), base: base)
+                case .commit(let hash, let parent):
+                    let old = request.kind == .added || parent == nil ? nil : try await repository.git(["cat-file", "blob", parent! + ":" + (request.oldPath ?? request.path)])
+                    let new = request.kind == .deleted ? nil : try await repository.git(["cat-file", "blob", hash + ":" + request.path])
+                    snapshot = Snapshot(old: old, new: new)
+                }
+                doc = await build(request, snapshot: snapshot)
+            } catch { doc = .message(L("Could not read remote file", "无法读取远程文件"), detail: error.localizedDescription) }
+        } else { doc = await build(request) }
         doc.loadMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
         return doc
     }
@@ -596,7 +617,17 @@ enum DiffLoader {
         return try? Data(contentsOf: url, options: .mappedIfSafe)
     }
 
-    private static func build(_ request: DiffRequest) async -> DiffDocument {
+    /// Remote snapshots use the same renderer without exposing a writable local file.
+    struct Snapshot: Equatable {
+        var old: Data?
+        var new: Data?
+    }
+
+    static func load(_ request: DiffRequest, snapshot: Snapshot) async -> DiffDocument {
+        await build(request, snapshot: snapshot)
+    }
+
+    private static func build(_ request: DiffRequest, snapshot: Snapshot? = nil) async -> DiffDocument {
         let root = request.root
         let language = LanguageSpec.detect(path: request.path)
         let ext = (request.path as NSString).pathExtension.lowercased()
@@ -607,7 +638,7 @@ enum DiffLoader {
 
         switch request.source {
         case .file:
-            newData = readWorktree(root, request.path)
+            newData = snapshot?.new ?? readWorktree(root, request.path)
             guard let data = newData else {
                 return .message(L("File not found", "文件不存在"), detail: request.path)
             }
@@ -621,7 +652,7 @@ enum DiffLoader {
             if data.count > maxTextBytes {
                 return .message(L("File too large to display", "文件过大，无法显示"), detail: data.count.byteSizeString)
             }
-            let (buffer, editing) = await makeWorktreeSide(data, language, url: root.appendingPathComponent(request.path), base: nil)
+            let (buffer, editing) = await makeRightSide(data, language, worktree: root.appendingPathComponent(request.path), base: nil)
             let doc = DiffDocument(left: .empty, right: buffer, hunks: [], language: language, isPlainFile: true)
             doc.editing = editing
             return doc
@@ -629,11 +660,17 @@ enum DiffLoader {
         case .worktree(let base):
             let hasOld = request.kind != .added && request.kind != .untracked
             let hasNew = request.kind != .deleted
-            async let old: Data? = hasOld ? Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
-            if hasNew { newData = readWorktree(root, request.path) }
-            oldData = await old
+            if let snapshot {
+                oldData = snapshot.old
+                newData = snapshot.new
+            } else {
+                async let old: Data? = hasOld ? Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
+                if hasNew { newData = readWorktree(root, request.path) }
+                oldData = await old
+            }
             // A commit compared with is named by its short hash, as in a commit's own diff.
             switch base {
+            case "": leftTitle = L("Index", "暂存区")
             case Git.emptyTree: leftTitle = L("Empty", "空")
             case ConflictBase.base.rev: leftTitle = L("Base (common ancestor)", "共同祖先")
             case ConflictBase.incoming.rev: leftTitle = L("Incoming", "传入的版本")
@@ -641,13 +678,24 @@ enum DiffLoader {
             }
             rightTitle = request.kind == .conflicted ? L("Result (Working Tree)", "合并结果（工作区）") : L("Working Tree", "工作区")
 
+        case .index(let base):
+            if let snapshot { oldData = snapshot.old; newData = snapshot.new }
+            else {
+                if request.kind != .added { oldData = await Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) }
+                if request.kind != .deleted { newData = await Git.blob(rev: "", path: request.path, in: root) }
+            }
+            leftTitle = base == Git.emptyTree ? L("Empty", "空") : "HEAD"
+            rightTitle = L("Index", "暂存区")
         case .commit(let hash, let parent):
             let hasOld = request.kind != .added && parent != nil
             let hasNew = request.kind != .deleted
-            async let old: Data? = hasOld ? Git.blob(rev: parent ?? "", path: request.oldPath ?? request.path, in: root) : nil
-            async let new: Data? = hasNew ? Git.blob(rev: hash, path: request.path, in: root) : nil
-            oldData = await old
-            newData = await new
+            if let snapshot { oldData = snapshot.old; newData = snapshot.new }
+            else {
+                async let old: Data? = hasOld ? Git.blob(rev: parent ?? "", path: request.oldPath ?? request.path, in: root) : nil
+                async let new: Data? = hasNew ? Git.blob(rev: hash, path: request.path, in: root) : nil
+                oldData = await old
+                newData = await new
+            }
             leftTitle = parent.map { String($0.prefix(7)) } ?? L("Empty", "空")
             rightTitle = String(hash.prefix(7))
         }
@@ -738,10 +786,10 @@ enum DiffLoader {
     /// and highlighted keeping the lexer states that editing needs. Otherwise read as any other side, with the reason.
     private static func makeWorktreeSide(_ data: Data, _ language: LanguageSpec, url: URL, base: Data?) async -> (TextBuffer, EditInfo?) {
         var info = EditInfo()
-        let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
-        if type == .typeSymbolicLink {
+        let type = url.isFileURL ? (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType : nil
+        if url.isFileURL && type == .typeSymbolicLink {
             info.readOnlyReason = L("A symbolic link · read-only", "符号链接 · 只读")
-        } else if !FileManager.default.isWritableFile(atPath: url.path) {
+        } else if url.isFileURL && !FileManager.default.isWritableFile(atPath: url.path) {
             // Read-only permissions, or locked in the Finder.
             info.readOnlyReason = L("No permission to write it · read-only", "没有写入权限 · 只读")
         } else if data.count > TextEditing.maxEditableBytes {

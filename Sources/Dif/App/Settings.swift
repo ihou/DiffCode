@@ -110,6 +110,7 @@ final class Settings {
     var ignoreWhitespace: Bool
     /// Soft-wrap long lines in the viewer instead of scrolling sideways.
     var wrapLines: Bool
+    var commitMode: CommitMode
     var flatList: Bool
     var sidebarWidth: Double
     var listWidth: Double
@@ -145,6 +146,7 @@ final class Settings {
         unified = defaults.bool(forKey: "unified")
         ignoreWhitespace = defaults.bool(forKey: "ignoreWhitespace")
         wrapLines = defaults.bool(forKey: "wrapLines")
+        commitMode = CommitMode(rawValue: defaults.string(forKey: "commitMode") ?? "") ?? .selection
         flatList = defaults.bool(forKey: "flatList")
         let sidebar = defaults.object(forKey: "sidebarWidth") as? Double ?? 240
         sidebarWidth = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, sidebar))
@@ -173,6 +175,7 @@ final class Settings {
         defaults.set(unified, forKey: "unified")
         defaults.set(ignoreWhitespace, forKey: "ignoreWhitespace")
         defaults.set(wrapLines, forKey: "wrapLines")
+        defaults.set(commitMode.rawValue, forKey: "commitMode")
         defaults.set(flatList, forKey: "flatList")
         defaults.set(sidebarWidth, forKey: "sidebarWidth")
         defaults.set(listWidth, forKey: "listWidth")

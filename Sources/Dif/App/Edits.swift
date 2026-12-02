@@ -115,7 +115,6 @@ extension AppStore {
         let run = { [weak self] in
             guard let self else { return }
             // Typing not yet written goes to the file first, so the backup ⌘Z restores from has it.
-            guard self.viewer.saveEdits() else { return }
             self.moveSelection(awayFrom: targets.filter { $0.kind != .added }, in: project)
             self.perform(in: project, failure: L("Rollback failed", "回滚失败")) {
                 let (record, failure) = try await WorkingTree.rollback(targets, in: project.url)
@@ -153,14 +152,12 @@ extension AppStore {
         if viewer.canEdit {
             // In the text being edited: an edit like any other, written at once, and ⌘Z in the diff takes it back.
             guard viewer.revertHunkInEditor(index) else { return }
-            if viewer.textMatchesBase, request.oldPath == nil, case .worktree(let base) = request.source, base == "HEAD" {
-                // With the last change gone the file is HEAD's again; drop anything still staged for it, so it leaves the list.
-                Task { @MainActor [weak project] in
+            Task { @MainActor [weak self, weak project] in
+                guard let self, await self.viewer.flushEdits() else { return }
+                if self.viewer.textMatchesBase, request.oldPath == nil, case .worktree(let base) = request.source, base == "HEAD" {
                     try? await WorkingTree.git(["checkout", "HEAD"], paths: [request.path], in: request.root)
-                    project?.refresh()
                 }
-            } else {
-                project.refresh()
+                project?.refresh()
             }
             viewer.focusCanvas()
             showToast(L("Rolled back a change in \(name)", "已回滚 \(name) 里的一处变更"),
@@ -172,6 +169,7 @@ extension AppStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isApplyingEdit = false }
+            guard await self.viewer.flushEdits() else { return }
             do {
                 let result = try await WorkingTree.revertHunk(request: request, hunk: hunk,
                                                               expectedLeft: document.left.lines, expectedRight: document.right.lines)
@@ -200,7 +198,6 @@ extension AppStore {
         guard !targets.isEmpty else { return }
         let run = { [weak self] in
             guard let self else { return }
-            guard self.viewer.saveEdits() else { return }
             self.moveSelection(awayFrom: targets, in: project)
             self.perform(in: project, failure: L("Could not delete", "删除失败")) {
                 let (record, failed) = try await WorkingTree.trash(targets, in: project.url)
@@ -212,6 +209,7 @@ extension AppStore {
                     ? L("Moved \((record.entries[0].path as NSString).lastPathComponent) to the Trash",
                         "已把 \((record.entries[0].path as NSString).lastPathComponent) 移到废纸篓")
                     : L("Moved \(moved) files to the Trash", "已把 \(moved) 个文件移到废纸篓")
+                if project.isRemote { summary = L("Deleted \(moved) remote files", "已删除 \(moved) 个远程文件") }
                 if !failed.isEmpty { summary += L(" · \(failed.count) could not be moved", " · \(failed.count) 个未能移动") }
                 return Outcome(record: record, summary: summary, failure: nil)
             }
@@ -222,13 +220,13 @@ extension AppStore {
         }
         let (items, hidden) = DialogRequest.files(targets)
         ask(DialogRequest(style: .destructive, symbol: "trash",
-                          title: targets.count == 1
+                          title: project.isRemote ? L("Delete \(targets.count) remote files?", "删除 \(targets.count) 个远程文件？") : targets.count == 1
                               ? L("Move “\(targets[0].name)” to the Trash?", "把“\(targets[0].name)”移到废纸篓？")
                               : L("Move \(targets.count) files to the Trash?", "把 \(targets.count) 个文件移到废纸篓？"),
-                          message: L("New files only. They can be taken out of the Trash, or brought back with ⌘Z.",
+                          message: project.isRemote ? L("New files only. Remote backups support Undo during this session; no system Trash is used.", "只删除新增文件。远端备份支持本次会话内撤销，不会移入系统废纸篓。") : L("New files only. They can be taken out of the Trash, or brought back with ⌘Z.",
                                      "只会移动新增的文件。可以从废纸篓里找回，也可以用 ⌘Z 撤销。"),
                           items: items, hiddenCount: hidden,
-                          confirmTitle: L("Move to Trash", "移到废纸篓"), onConfirm: run))
+                          confirmTitle: project.isRemote ? L("Delete", "删除") : L("Move to Trash", "移到废纸篓"), onConfirm: run))
     }
 
     // MARK: Undo
@@ -244,10 +242,12 @@ extension AppStore {
             return
         }
         // The undo puts files back only if nothing changed them since; typing on screen counts once written.
-        guard viewer.saveEdits(), let item = undoStack.popLast() else { return }
+        guard let item = undoStack.last else { return }
         isApplyingEdit = true
         Task { @MainActor [weak self] in
             guard let self else { return }
+            guard await self.viewer.flushEdits() else { self.isApplyingEdit = false; return }
+            _ = self.undoStack.popLast()
             let result = await WorkingTree.undo(item.record)
             // An earlier operation on the same file expects to find what it left behind; it is back, with a new timestamp.
             for (path, stamp) in result.restored {
@@ -302,6 +302,7 @@ extension AppStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isApplyingEdit = false }
+            guard await self.viewer.flushEdits() else { return }
             do {
                 let outcome = try await work()
                 self.pushUndo(UndoItem(record: outcome.record, projectID: project.id, summary: outcome.summary))

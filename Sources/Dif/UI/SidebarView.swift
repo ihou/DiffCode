@@ -23,7 +23,17 @@ struct SidebarView: View {
                         IconButton(symbol: "magnifyingglass", help: L("Search Projects", "搜索项目"), isActive: search != nil, size: 11.5) {
                             if search == nil { search = "" } else { endSearch(refocus: false) }
                         }
-                        IconButton(symbol: "plus", help: L("Add Project (⌘N)", "添加项目 (⌘N)"), size: 12) { store.presentAddProject() }
+                        Menu {
+                            Button(L("Local Location…", "本地位置…")) { store.presentLocalProject() }
+                            Button(L("SSH Location…", "SSH 位置…")) { store.addingSSH = true }
+                                .disabled(Sandbox.isActive)
+                        } label: {
+                            Image(systemName: "plus").font(.ui(size: 12)).frame(width: 22, height: 22)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help(L("Add Project (⌘N)", "添加项目 (⌘N)"))
                     }
                 }
                 .padding(.leading, 16)
@@ -301,7 +311,7 @@ private struct ProjectRow: View {
     }
 
     var body: some View {
-        let collapsed = store.collapsedProjects.contains(project.url.path)
+        let collapsed = store.collapsedProjects.contains(project.key)
         let changes = project.changes.count + store.hiddenChanges(under: project)
         HStack(spacing: 9) {
             if nested {
@@ -331,11 +341,13 @@ private struct ProjectRow: View {
                     .fill(Color.difChip)
                     .frame(width: UI.s(24), height: UI.s(24))
                     .overlay(Image(systemName: "square.on.square").font(.ui(size: 11, weight: .medium)).foregroundStyle(Color.difText2))
+            } else if project.isRemote {
+                Image(systemName: "network").foregroundStyle(Color.difAccent).frame(width: UI.s(24), height: UI.s(24))
             } else {
                 ProjectAvatar(name: project.name)
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(title)
+                Text(project.isRemote && project.worktreeOf == nil ? title + " · SSH" : title)
                     .font(.ui(size: 13, weight: .medium))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
@@ -376,12 +388,12 @@ private struct ProjectRow: View {
         .help(collapsed && changes > project.changes.count
               ? project.url.path + "\n" + L("\(changes - project.changes.count) changes folded away under it",
                                              "折叠起来的项目里有 \(changes - project.changes.count) 处改动")
-              : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path))
+              : (project.isRemote ? project.locationLabel : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path)))
         .contextMenu {
-            if AppEnvironment.canOpenEditors {
+            if !project.isRemote, AppEnvironment.canOpenEditors {
                 Button(store.openProjectInEditorTitle) { store.openProjectInEditor(project) }
             }
-            Button(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
+            if !project.isRemote { Button(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([project.url]) } }
             Button(L("Copy Path", "复制路径")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(project.url.path, forType: .string)

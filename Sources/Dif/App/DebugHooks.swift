@@ -976,6 +976,7 @@ enum DebugHooks {
         guard let request = store.viewer.request else { return "-" }
         let source: String
         switch request.source {
+        case .index: source = "index"
         case .file: source = "file"
         case .worktree(let base): source = "worktree(\(base.prefix(7)))"
         case .commit(let hash, let parent): source = "commit(\(hash.prefix(7))<-\(parent?.prefix(7) ?? "root"))"

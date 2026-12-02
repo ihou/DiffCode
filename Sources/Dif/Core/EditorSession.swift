@@ -304,9 +304,9 @@ final class EditorSession {
     }
 
     /// `data` is now what the file holds and what is on screen.
-    func didWrite(_ data: Data) {
+    func didWrite(_ data: Data, version writtenVersion: Int? = nil) {
         diskFingerprint = TextCodec.fingerprint(data)
-        savedVersion = version
+        savedVersion = writtenVersion ?? version
     }
 
     /// Typing was undone back to what the file holds: nothing to write after all.

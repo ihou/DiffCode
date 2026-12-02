@@ -50,7 +50,21 @@ extension Git {
     static func gitDirectory(in dir: URL) async -> URL? {
         guard let out = try? await runString(["rev-parse", "--absolute-git-dir"], in: dir) else { return nil }
         let path = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.isEmpty ? nil : URL(fileURLWithPath: path)
+        return path.isEmpty ? nil : dir.repositoryURL(path: path)
+    }
+
+    static func operationAt(_ directory: URL) async throws -> RepoOperation? {
+        if directory.isFileURL { return operation(in: directory) }
+        let q = SSHRepository.quote(directory.path)
+        let data = try await Files.shell(directory, "cd " + q + " && if [ -d rebase-merge ] || [ -d rebase-apply ]; then printf rebase; elif [ -f MERGE_HEAD ]; then printf merge; elif [ -f CHERRY_PICK_HEAD ]; then printf cherryPick; elif [ -f REVERT_HEAD ]; then printf revert; fi")
+        return RepoOperation(rawValue: String(decoding: data, as: UTF8.self))
+    }
+
+    static func preparedMessageAt(_ directory: URL) async -> String? {
+        guard let data = try? await Files.read(directory.appendingPathComponent("MERGE_MSG")) else { return nil }
+        let text = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.hasPrefix("#") }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     /// What git is in the middle of, from the marker files it keeps in its directory.

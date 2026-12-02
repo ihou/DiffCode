@@ -75,7 +75,7 @@ struct FileTreePanel: View {
                                  if scroll.topIndex != index { scroll.topIndex = index }
                              },
                              menu: { row in menu(row) },
-                             dragURLs: { row in [project.url.appendingPathComponent(row.path)] }) { row, _, _ in
+                             dragURLs: { row in project.isRemote ? [] : [project.url.appendingPathComponent(row.path)] }) { row, _, _ in
                     TreeRowView(row: row, indent: indent, filtering: filtering,
                                 guideLevel: guide.flatMap { row.depth > $0.level && row.path.hasPrefix($0.prefix) ? $0.level : nil },
                                 isFlashing: project.treeFlashID == row.id, isOnScreen: row.id == onScreen)
@@ -194,9 +194,9 @@ struct FileTreePanel: View {
             }
         }
         menu.addItem(.separator())
-        add(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        if !project.isRemote { add(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
         add(L("Copy Path", "复制路径")) { store.copyText(row.path) }
-        if AppEnvironment.canOpenEditors {
+        if !project.isRemote, AppEnvironment.canOpenEditors {
             // The whole project, whichever row was clicked.
             menu.addItem(.separator())
             add(store.openProjectInEditorTitle) { store.openProjectInEditor(project) }

@@ -87,6 +87,8 @@ extension AppStore {
             // File
             AppCommand(id: "project.add", title: L("Add Project…", "添加项目…"), symbol: "plus.rectangle.on.folder", group: .file,
                        key: "n", modifiers: .command) { [weak self] in self?.presentAddProject() },
+            AppCommand(id: "project.ssh", title: L("Add SSH Project…", "添加 SSH 项目…"), symbol: "network", group: .file,
+                       isEnabled: { !Sandbox.isActive }) { [weak self] in self?.addingSSH = true },
             AppCommand(id: "git.refresh", title: L("Refresh", "刷新"), symbol: "arrow.clockwise", group: .file,
                        key: "r", modifiers: .command) { [weak self] in self?.refreshCurrent() },
             // Edits are written on their own a moment after typing stops; this writes them now.

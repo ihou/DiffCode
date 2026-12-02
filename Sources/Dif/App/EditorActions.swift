@@ -11,6 +11,7 @@ extension AppStore {
 
     /// Opens `path` of the repository at `root` in the chosen editor, asking which one first if none is chosen.
     func openInEditor(root: URL, path: String, line: Int = 1, column: Int = 1) {
+        guard root.isFileURL else { return }
         let file = root.appendingPathComponent(path)
         guard FileManager.default.fileExists(atPath: file.path) else {
             showToast(L("\(file.lastPathComponent) is not in the working tree", "工作区里没有 \(file.lastPathComponent)"))
@@ -33,6 +34,7 @@ extension AppStore {
 
     /// Opens the folder of `project` in the chosen editor, asking which one first if none is chosen.
     func openProjectInEditor(_ project: Project) {
+        guard !project.isRemote else { return }
         let folder = project.url
         guard FileManager.default.fileExists(atPath: folder.path) else {
             showToast(L("The folder \(folder.lastPathComponent) is gone", "文件夹 \(folder.lastPathComponent) 不存在了"))
@@ -99,6 +101,7 @@ extension AppStore {
 
     /// "Open in GoLand" for a file in a list: at the line the viewer is on when it shows that file, else at the top.
     func addOpenInEditorItem(to menu: NSMenu, root: URL, path: String) {
+        guard root.isFileURL else { return }
         guard AppEnvironment.canOpenEditors else { return }
         menu.addItem(ClosureMenuItem(openInEditorTitle) { [weak self] in
             guard let self else { return }

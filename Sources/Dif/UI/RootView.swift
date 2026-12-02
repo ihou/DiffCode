@@ -98,6 +98,9 @@ struct RootView: View {
                     .zIndex(30)
             }
         }
+        .sheet(isPresented: Binding(get: { store.addingSSH }, set: { store.addingSSH = $0 })) {
+            ConnectionView().environment(store)
+        }
         .background(Color.difWindow)
         .ignoresSafeArea()
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in

@@ -15,7 +15,6 @@ extension AppStore {
             showToast(L("No local changes to stash", "没有可暂存的本地改动"))
             return
         }
-        guard viewer.saveEdits() else { return }
         let head = project.status.branch ?? project.status.shortHead
         var request = DialogRequest(style: .info, symbol: "tray.and.arrow.down",
                                     title: L("Stash local changes", "Stash 本地改动"),
@@ -37,7 +36,6 @@ extension AppStore {
     }
 
     private func stash(message: String, includeUntracked: Bool, in project: Project) {
-        guard viewer.saveEdits() else { return }
         runActivity(L("Stashing…", "正在暂存…"), in: project) { [weak self] in
             do {
                 let entry = try await Git.stashPush(message: message, includeUntracked: includeUntracked, in: project.url)
@@ -77,7 +75,6 @@ extension AppStore {
             showToast(L("Finish or abort the \(operation.command) first", "请先完成或中止当前的 \(operation.command)"))
             return
         }
-        guard viewer.saveEdits() else { return }
         runActivity(drop ? L("Popping the stash…", "正在弹出 stash…") : L("Applying the stash…", "正在应用 stash…"), in: project) { [weak self] in
             do {
                 try await Git.stashApply(entry, drop: drop, in: project.url)

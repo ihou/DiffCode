@@ -18,7 +18,7 @@ extension AppStore {
         project.activity = title
         project.activityCancellable = cancellable
         project.activityTask = Task { @MainActor [weak project] in
-            await work()
+            if await self.viewer.flushEdits() { await work() }
             project?.activity = nil
             project?.activityTask = nil
         }
@@ -143,7 +143,6 @@ extension AppStore {
             showToast(L("Finish or abort the \(project.status.operation!.command) first", "请先完成或中止当前的 \(project.status.operation!.command)"))
             return
         }
-        guard viewer.saveEdits() else { return }
         runActivity(L("Checking out \(title)…", "正在检出 \(title)…"), in: project) { [weak self] in
             do {
                 try await attempt()
@@ -246,7 +245,6 @@ extension AppStore {
             showToast(L("Finish or abort the \(operation.command) first", "请先完成或中止当前的 \(operation.command)"))
             return
         }
-        guard viewer.saveEdits() else { return }
         runActivity(L("Pulling…", "正在拉取…"), cancellable: true, in: project) { [weak self] in
             let before = await Git.resolveCommit("HEAD", in: project.url)
             do {
@@ -282,7 +280,7 @@ extension AppStore {
                 } else if !autostash, message.contains("would be overwritten by merge") || message.contains("cannot pull with rebase")
                             || message.contains("commit or stash them") || message.contains("commit your changes or stash them") {
                     self.offerAutostashPull(upstream, mode: mode, in: project, error: error)
-                } else if let directory = project.gitDirectory, Git.operation(in: directory) != nil {
+                } else if let directory = project.gitDirectory, (try? await Git.operationAt(directory)) != nil {
                     self.showConflictsNotice(L("The pull stopped at conflicts", "拉取在冲突处停下了"), note: nil)
                 } else {
                     self.showFailure(L("Pull failed", "拉取失败"), error, note: self.remoteNote(error))
@@ -533,7 +531,6 @@ extension AppStore {
             commitCurrent()
             return
         }
-        guard viewer.saveEdits() else { return }
         runActivity(L("Continuing the \(operation.command)…", "正在继续 \(operation.command)…"), in: project) { [weak self] in
             do {
                 try await Git.continueOperation(operation, in: project.url)
@@ -543,7 +540,7 @@ extension AppStore {
             } catch {
                 guard let self else { return }
                 self.afterBranchesChanged(project)
-                if let directory = project.gitDirectory, Git.operation(in: directory) != nil,
+                if let directory = project.gitDirectory, (try? await Git.operationAt(directory)) != nil,
                    let clashes = try? await Git.runString(["diff", "--name-only", "--diff-filter=U"], in: project.url),
                    !clashes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.showConflictsNotice(L("Stopped at more conflicts", "又在冲突处停下了"), note: nil)
@@ -583,7 +580,8 @@ extension AppStore {
 extension AppStore {
     /// Tells git the file is resolved. Asks first if it still has conflict markers in it.
     func markResolved(_ path: String, in project: Project) {
-        guard viewer.saveEdits() else { return }
+        Task { @MainActor [self] in
+            guard await viewer.flushEdits() else { return }
         let url = project.url.appendingPathComponent(path)
         let resolve: () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
@@ -596,7 +594,7 @@ extension AppStore {
                 }
             }
         }
-        if let data = try? Data(contentsOf: url), Git.hasConflictMarkers(data) {
+        if let data = try? await Files.read(url), Git.hasConflictMarkers(data) {
             var request = DialogRequest(style: .caution, symbol: "exclamationmark.triangle",
                                         title: L("\((path as NSString).lastPathComponent) still has conflict markers", "\((path as NSString).lastPathComponent) 里还有冲突标记"),
                                         message: L("Lines starting with <<<<<<< or >>>>>>> are still in the file. Mark it as resolved anyway?",
@@ -606,6 +604,7 @@ extension AppStore {
             ask(request)
         } else {
             resolve()
+        }
         }
     }
 

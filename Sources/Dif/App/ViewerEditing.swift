@@ -91,7 +91,7 @@ extension ViewerModel {
         if isDirty { isDirty = false }
     }
 
-    private static func historyKey(_ root: URL, _ path: String) -> String { root.path + "\u{0}" + path }
+    private static func historyKey(_ root: URL, _ path: String) -> String { root.repositoryKey + "\u{0}" + path }
 
     /// Whether the viewer is editing `path` of the repository at `root` and has changed it since it was opened.
     func isEditing(root: URL, path: String) -> Bool {
@@ -155,6 +155,10 @@ extension ViewerModel {
         guard let editor, let request else { return true }
         container?.canvas.commitComposition()
         guard editor.isDirty else { return true }
+        if editor.root.isSSH {
+            startRemoteSave()
+            return false
+        }
         guard let data = editor.encoded() else {
             onToast?(L("Not saved: the text cannot be written in the file's encoding", "没有保存：内容无法用文件原来的编码写入"))
             return false
@@ -193,6 +197,42 @@ extension ViewerModel {
         // Who changed what is worked out again from the file as written.
         if annotating { scheduleAnnotations() }
         return true
+    }
+
+    /// Actions that consume the working file await this, including edits made during an upload.
+    func flushEdits() async -> Bool {
+        while editor?.root.isSSH == true, editor?.isDirty == true {
+            startRemoteSave()
+            guard let pending = remoteSave, await pending.value else { return false }
+        }
+        return saveEdits()
+    }
+
+    private func startRemoteSave() {
+        guard remoteSave == nil, let session = editor, session.isDirty, let data = session.encoded() else { return }
+        let version = session.version, expected = session.diskFingerprint
+        remoteSave = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            defer { self.remoteSave = nil }
+            do {
+                let current = try await Files.read(session.url)
+                guard TextCodec.fingerprint(current) == expected else {
+                    if self.editor === session { self.takeDiskVersion(current) }
+                    return false
+                }
+                if current != data { try await Files.replace(session.url, expected: current, data: data) }
+                session.didWrite(data, version: version)
+                if self.editor === session {
+                    self.updateDirty()
+                    if session.isDirty { self.scheduleSave() }
+                }
+                self.onFileWritten?(session.root)
+                return true
+            } catch {
+                self.onToast?(L("Not saved: \(error.localizedDescription)", "保存失败：\(error.localizedDescription)"))
+                return false
+            }
+        }
     }
 
     /// The file changed underneath unsaved typing: its version replaces the text, as a step ⌘Z takes back.
@@ -375,6 +415,7 @@ extension ViewerModel {
         }
         updateDirty()
         scheduleDiff()
+        if editor.root.isSSH { saveEdits(); return true }
         return saveEdits()
     }
 

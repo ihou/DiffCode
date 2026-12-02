@@ -43,9 +43,9 @@ struct CommitPanel: View {
 
     var body: some View {
         @Bindable var settings = store.settings
-        let included = project.includedChanges
+        let included = project.commitChanges
         // Lines left out of a file do not count.
-        let out = included.compactMap { project.excludedLines[$0.path] }
+        let out = (project.commitMode == .staging ? [] : included).compactMap { project.excludedLines[$0.path] }
         let partial = out.filter { !$0.isEmpty }.count
         let outAdded = out.reduce(0) { $0 + $1.filter { !$0.removed }.count }, outRemoved = out.reduce(0) { $0 + $1.filter(\.removed).count }
         let added = max(0, included.reduce(0) { $0 + ($1.additions ?? 0) } - outAdded)
@@ -53,7 +53,7 @@ struct CommitPanel: View {
         let operation = project.status.operation
         let merging = operation == .merge
         let amend = project.amend && operation == nil
-        let canCommit = (merging ? project.status.conflictCount == 0 : ((!included.isEmpty || amend) && operation == nil)) && !project.isCommitting
+        let canCommit = (merging ? project.status.conflictCount == 0 : ((!included.isEmpty || amend) && operation == nil)) && !project.isCommitting && project.activity == nil
             && !project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // The list keeps at least a few rows.
         let ceiling = max(Settings.commitBoxRange.lowerBound, min(Settings.commitBoxRange.upperBound, Double(columnHeight) - 220))
@@ -61,7 +61,7 @@ struct CommitPanel: View {
             HorizontalResizeHandle(height: $settings.commitBoxHeight, range: Settings.commitBoxRange.lowerBound...ceiling, onEnd: { settings.save() })
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
-                    Text(merging ? L("Finishing the merge: what it brought, plus the ticked files", "完成合并：合并带来的改动，加上勾选的文件")
+                    Text(project.commitMode == .staging ? L("Commit \(included.count) staged files", "提交暂存区的 \(included.count) 个文件") : merging ? L("Finishing the merge: what it brought, plus the ticked files", "完成合并：合并带来的改动，加上勾选的文件")
                                  : amend ? amendSummary(included: included.count, partial: partial)
                                  : L("\(included.count) of \(project.changes.count) files to commit", "将提交 \(included.count) / \(project.changes.count) 个文件")
                                    + (partial == 0 ? "" : L(" · \(partial) in part", " · \(partial) 个部分提交")))
@@ -172,12 +172,12 @@ struct CommitPanel: View {
         if let operation = project.status.operation {
             if operation != .merge { return L("A \(operation.command) is in progress · Continue it above the list", "正在进行 \(operation.command) · 请用列表上方的“继续”") }
             if project.status.conflictCount > 0 { return L("Resolve the conflicts first", "请先解决冲突") }
-        } else if included == 0, !amend { return L("Tick the files to commit", "先勾选要提交的文件") }
+        } else if included == 0, !amend { return project.commitMode == .staging ? L("Stage changes first", "请先暂存修改") : L("Tick the files to commit", "先勾选要提交的文件") }
         if amend, !project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return L("Replace the last commit (⌘↩)", "替换上一次提交 (⌘↩)")
         }
         if project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return L("Write a commit message first", "先写提交说明") }
-        return L("Commit the ticked files (⌘↩)", "提交勾选的文件 (⌘↩)")
+        return project.commitMode == .staging ? L("Commit the staging area (⌘↩)", "提交暂存区 (⌘↩)") : L("Commit the ticked files (⌘↩)", "提交勾选的文件 (⌘↩)")
     }
 }
 

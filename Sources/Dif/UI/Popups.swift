@@ -744,6 +744,14 @@ struct SettingsView: View {
             if AppEnvironment.canOpenEditors {
                 row(L("External editor (F4)", "外部编辑器（F4）")) { editorPicker(settings.editor) }
             }
+            row(L("Commit mode", "提交模式")) {
+                CommitModePicker(selection: store.currentProject?.commitMode ?? settings.commitMode) { mode in
+                    if let project = store.currentProject { project.commitModeOverride = mode }
+                    else { settings.commitMode = mode; settings.save() }
+                }
+                .frame(width: UI.s(240), height: UI.s(24), alignment: .trailing)
+                .disabled(store.currentProject.map { $0.isCommitting || $0.activity != nil } ?? false)
+            }
         }
         .padding(20)
     }
@@ -803,6 +811,37 @@ struct SettingsView: View {
             IconButton(symbol: "minus", help: down) { change(-1) }
             Text("\(Int(value)) pt").font(.ui(size: 12.5, design: .rounded)).frame(width: UI.s(44))
             IconButton(symbol: "plus", help: up) { change(1) }
+        }
+    }
+}
+
+/// Keep the popup's bezel full-width on macOS versions that compact SwiftUI menu labels.
+private struct CommitModePicker: NSViewRepresentable {
+    var selection: CommitMode
+    var choose: (CommitMode) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(choose: choose) }
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.controlSize = .small
+        button.addItems(withTitles: CommitMode.allCases.map(\.title))
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        button.setAccessibilityLabel(L("Commit mode", "提交模式"))
+        return button
+    }
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.choose = choose
+        button.font = .systemFont(ofSize: UI.s(12))
+        button.isEnabled = context.environment.isEnabled
+        button.selectItem(at: CommitMode.allCases.firstIndex(of: selection) ?? 0)
+    }
+    @MainActor final class Coordinator: NSObject {
+        var choose: (CommitMode) -> Void
+        init(choose: @escaping (CommitMode) -> Void) { self.choose = choose }
+        @objc func changed(_ sender: NSPopUpButton) {
+            guard CommitMode.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+            choose(CommitMode.allCases[sender.indexOfSelectedItem])
         }
     }
 }
