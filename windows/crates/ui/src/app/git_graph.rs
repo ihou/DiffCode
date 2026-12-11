@@ -994,9 +994,8 @@ mod tests {
     }
 
     #[test]
-    fn idea_order_pins_current_and_favorites_then_groups_then_natural_names() {
-        let mut g = GitGraph::default();
-        g.refs = ["test10", "release/v1", "zeta", "main", "test2", "feature/task10", "develop", "feature/task2"].iter().map(|name| branch(name, None)).collect();
+    fn the_current_branch_and_favorites_come_first_then_folders_then_names_in_natural_order() {
+        let mut g = GitGraph { refs: ["test10", "release/v1", "zeta", "main", "test2", "feature/task10", "develop", "feature/task2"].iter().map(|name| branch(name, None)).collect(), ..GitGraph::default() };
         g.refs[6].is_head = true;
         g.favorite_overrides.insert("refs/heads/zeta".into(), true);
         let ids = |g: &GitGraph| g.branch_rows().into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -1030,11 +1029,10 @@ mod tests {
 
     #[test]
     fn origin_opens_by_default_but_its_subgroups_and_other_remotes_stay_closed() {
-        let mut g = GitGraph::default();
-        g.refs = ["origin/main", "origin/feature/task", "upstream/main"].iter().map(|name| GitRef {
+        let mut g = GitGraph { refs: ["origin/main", "origin/feature/task", "upstream/main"].iter().map(|name| GitRef {
             name: format!("refs/remotes/{name}"), short_name: (*name).into(), kind: RefKind::Remote,
             ..branch(name, None)
-        }).collect();
+        }).collect(), ..GitGraph::default() };
         let rows = g.branch_rows();
         for (id, depth) in [("section:remote", 0), ("group:remote:origin", 1), ("group:remote:upstream", 1), ("group:remote:origin/feature", 2), ("ref:refs/remotes/origin/main", 2)] {
             assert_eq!(rows.iter().find(|r| r.id == id).unwrap().depth, depth, "{id}");
@@ -1054,8 +1052,7 @@ mod tests {
 
     #[test]
     fn disambiguated_short_names_do_not_add_namespace_groups() {
-        let mut g = GitGraph::default();
-        g.refs = vec![GitRef { short_name: "heads/release/2026/v1".into(), is_head: true, ..branch("release/2026/v1", None) }];
+        let mut g = GitGraph { refs: vec![GitRef { short_name: "heads/release/2026/v1".into(), is_head: true, ..branch("release/2026/v1", None) }], ..GitGraph::default() };
         g.reveal_head_path();
         assert!(g.expanded_paths.contains("local:release/2026"));
         assert_eq!(g.branch_rows().last().unwrap().id, "ref:refs/heads/release/2026/v1");
@@ -1063,8 +1060,7 @@ mod tests {
 
     #[test]
     fn paths_default_closed_except_head_and_refresh_respects_manual_collapse() {
-        let mut g = GitGraph::default();
-        g.refs = vec![branch("release/2026/v1", None), branch("plain", None), GitRef { is_head: true, ..branch("feature/team/task", None) }, branch("release/2025/v2", None)];
+        let mut g = GitGraph { refs: vec![branch("release/2026/v1", None), branch("plain", None), GitRef { is_head: true, ..branch("feature/team/task", None) }, branch("release/2025/v2", None)], ..GitGraph::default() };
         g.reveal_head_path();
         assert_eq!(g.branch_rows().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["scope:all", "section:local", "group:local:feature", "group:local:feature/team", "ref:refs/heads/feature/team/task", "group:local:release", "ref:refs/heads/plain"]);
         let rows = g.branch_rows();

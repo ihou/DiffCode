@@ -714,7 +714,7 @@ mod tests {
         s.save();
         let restored = Settings::load(&file);
         assert_eq!(restored.branch_favorites, s.branch_favorites);
-        assert_eq!(restored.branch_favorites[&repo]["refs/heads/main"], false);
+        assert!(!restored.branch_favorites[&repo]["refs/heads/main"]);
         let mut other = Settings::load(&file);
         other.branch_favorites.entry("other".into()).or_default().insert("refs/tags/v1".into(), true);
         other.save();
