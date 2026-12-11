@@ -33,6 +33,7 @@ pub enum GraphScope {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BranchRowKind {
     Section { key: &'static str, title: String, count: usize, expanded: bool },
+    Group { key: String, title: String, count: usize, expanded: bool },
     Scope { scope: GraphScope, title: String, icon: Icon },
     Ref(GitRef),
 }
@@ -41,11 +42,22 @@ pub enum BranchRowKind {
 pub struct BranchRow {
     pub id: String,
     pub kind: BranchRowKind,
+    pub depth: usize,
+}
+
+/// Disambiguated short names may include "heads/" or "tags/"; those are not user path segments.
+fn ref_path(r: &GitRef) -> &str {
+    let prefix = match r.kind {
+        RefKind::Local => "refs/heads/",
+        RefKind::Remote => "refs/remotes/",
+        RefKind::Tag => "refs/tags/",
+    };
+    r.name.strip_prefix(prefix).unwrap_or(&r.short_name)
 }
 
 impl BranchRow {
     pub fn is_selectable(&self) -> bool {
-        !matches!(self.kind, BranchRowKind::Section { .. })
+        !matches!(self.kind, BranchRowKind::Section { .. } | BranchRowKind::Group { .. })
     }
 }
 
@@ -93,6 +105,9 @@ pub struct GitGraph {
     pub selected_branch_ids: HashSet<String>,
     pub branch_filter: TextField,
     pub collapsed_sections: HashSet<&'static str>,
+    pub favorite_overrides: HashMap<String, bool>,
+    pub expanded_paths: HashSet<String>,
+    revealed_head: Option<String>,
     /// Where the dropdown hangs from (the branch label); None for the top left corner.
     pub anchor: Option<Point>,
     pub graph_scroll: Scroll,
@@ -154,6 +169,9 @@ impl Default for GitGraph {
             selected_branch_ids: HashSet::new(),
             branch_filter: TextField::new(),
             collapsed_sections: ["tags"].into_iter().collect(),
+            favorite_overrides: HashMap::new(),
+            expanded_paths: ["remote:origin".to_string()].into_iter().collect(),
+            revealed_head: None,
             anchor: None,
             graph_scroll: Scroll::default(),
             branch_scroll: Scroll::default(),
@@ -198,36 +216,88 @@ impl GitGraph {
         }
     }
 
+    pub fn is_favorite(&self, r: &GitRef) -> bool {
+        if let Some(choice) = self.favorite_overrides.get(&r.name) { return *choice; }
+        let path = ref_path(r);
+        let branch = if r.kind == RefKind::Remote { path.split_once('/').map(|(_, name)| name).unwrap_or(path) } else { path };
+        r.kind != RefKind::Tag && matches!(branch, "main" | "master")
+    }
+
+    fn reveal_head_path(&mut self) {
+        let head = self.refs.iter().find(|r| r.kind == RefKind::Local && r.is_head);
+        let name = head.map(|r| r.name.clone());
+        if name == self.revealed_head { return; }
+        self.revealed_head = name;
+        if let Some(head) = head {
+            let parts: Vec<_> = ref_path(head).split('/').collect();
+            for depth in 1..parts.len() {
+                self.expanded_paths.insert(format!("local:{}", parts[..depth].join("/")));
+            }
+        }
+    }
+
+    fn path_rows(&self, refs: &[&GitRef], section: &str, depth: usize, filtering: bool, rows: &mut Vec<BranchRow>) {
+        let mut order = Vec::new();
+        let mut groups: HashMap<String, Vec<&GitRef>> = HashMap::new();
+        for r in refs {
+            let path = ref_path(r).split('/').take(depth + 1).collect::<Vec<_>>().join("/");
+            if !groups.contains_key(&path) { order.push(path.clone()); }
+            groups.entry(path).or_default().push(r);
+        }
+        let rank = |path: &String| {
+            let r = groups[path][0];
+            if ref_path(r).split('/').count() > depth + 1 { 2 }
+            else if r.kind == RefKind::Local && r.is_head { 0 }
+            else if self.is_favorite(r) { 1 }
+            else { 3 }
+        };
+        order.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| crate::core::util::natural_cmp(a, b)));
+        // Remote names sit one level inside their category, independently of path indices.
+        let row_depth = depth + usize::from(section == "remote");
+        for path in order {
+            let children = &groups[&path];
+            let first = children[0];
+            let parts: Vec<_> = ref_path(first).split('/').collect();
+            if parts.len() == depth + 1 {
+                rows.push(BranchRow { id: format!("ref:{}", first.name), kind: BranchRowKind::Ref(first.clone()), depth: row_depth });
+            } else {
+                let key = format!("{section}:{path}");
+                let expanded = filtering || self.expanded_paths.contains(&key);
+                rows.push(BranchRow { id: format!("group:{key}"), kind: BranchRowKind::Group {
+                    key, title: parts[depth].into(), count: children.len(), expanded,
+                }, depth: row_depth });
+                if expanded { self.path_rows(children, section, depth + 1, filtering, rows); }
+            }
+        }
+    }
+
     pub fn branch_rows(&self) -> Vec<BranchRow> {
         let needle = self.branch_filter.text.trim().to_lowercase();
         let matching: Vec<&GitRef> =
             if needle.is_empty() { self.refs.iter().collect() } else { self.refs.iter().filter(|r| r.short_name.to_lowercase().contains(&needle)).collect() };
         let mut rows = vec![BranchRow {
             id: "scope:all".into(),
+            depth: 0,
             kind: BranchRowKind::Scope { scope: GraphScope::All, title: l("All branches", "全部分支"), icon: Icon::BranchFork },
         }];
         if !self.refs.is_empty() && !self.refs.iter().any(|r| r.kind == RefKind::Local && r.is_head) {
             rows.push(BranchRow {
                 id: "scope:head".into(),
+                depth: 0,
                 kind: BranchRowKind::Scope { scope: GraphScope::Head, title: l("HEAD (detached)", "HEAD（游离）"), icon: Icon::Circle },
             });
         }
         let sections = [("local", l("Local", "本地分支"), RefKind::Local), ("remote", l("Remote", "远程分支"), RefKind::Remote), ("tags", l("Tags", "标签"), RefKind::Tag)];
         for (key, title, kind) in sections {
-            let mut list: Vec<&GitRef> = matching.iter().copied().filter(|r| r.kind == kind).collect();
+            let list: Vec<&GitRef> = matching.iter().copied().filter(|r| r.kind == kind).collect();
             if list.is_empty() {
                 continue;
             }
-            // The checked-out branch first; the rest stay newest first, as for-each-ref sorted them.
-            if let Some(head) = list.iter().position(|r| r.is_head) {
-                let r = list.remove(head);
-                list.insert(0, r);
-            }
             // While filtering, every section with a match is open.
             let expanded = !needle.is_empty() || !self.collapsed_sections.contains(key);
-            rows.push(BranchRow { id: format!("section:{key}"), kind: BranchRowKind::Section { key, title, count: list.len(), expanded } });
+            rows.push(BranchRow { id: format!("section:{key}"), depth: 0, kind: BranchRowKind::Section { key, title, count: list.len(), expanded } });
             if expanded {
-                rows.extend(list.into_iter().map(|r| BranchRow { id: format!("ref:{}", r.name), kind: BranchRowKind::Ref(r.clone()) }));
+                self.path_rows(&list, key, 0, !needle.is_empty(), &mut rows);
             }
         }
         rows
@@ -318,12 +388,14 @@ impl App {
     /// Called as the dropdown opens: reloads, since commits and branches may have moved since last time.
     fn prepare_git_graph(&mut self, id: ProjectId) {
         let Some(url) = self.project(id).map(|p| p.url.clone()) else { return };
+        let favorites = self.settings.branch_favorites.get(&url.to_string_lossy().into_owned()).cloned().unwrap_or_default();
         let g = &mut self.git_graph;
         if g.project != Some(id) {
             *g = GitGraph { anchor: g.anchor, ..GitGraph::default() };
             g.project = Some(id);
             g.root = Some(url);
         }
+        g.favorite_overrides = favorites;
         g.drop_search();
         g.graph_scroll = Scroll::default();
         g.reveal = true;
@@ -372,6 +444,7 @@ impl App {
                 app.git_graph.unpushed = unpushed;
                 if refs != app.git_graph.refs {
                     app.git_graph.refs = refs;
+                    app.git_graph.reveal_head_path();
                 }
             },
         );
@@ -602,6 +675,11 @@ impl App {
                     c.insert(key);
                 }
             }
+            BranchRowKind::Group { key, .. } => {
+                if !self.git_graph.branch_filter.text.trim().is_empty() { return; }
+                let paths = &mut self.git_graph.expanded_paths;
+                if !paths.remove(key) { paths.insert(key.clone()); }
+            }
             BranchRowKind::Scope { scope, .. } => self.set_graph_scope(scope.clone(), row.id.clone()),
             BranchRowKind::Ref(r) => self.set_graph_scope(GraphScope::Refs(vec![r.name.clone()]), row.id.clone()),
         }
@@ -701,6 +779,15 @@ impl App {
         items
     }
 
+    pub fn toggle_graph_favorite(&mut self, r: &GitRef) {
+        let choice = !self.git_graph.is_favorite(r);
+        self.git_graph.favorite_overrides.insert(r.name.clone(), choice);
+        if let Some(root) = &self.git_graph.root {
+            self.settings.branch_favorites.entry(root.to_string_lossy().into_owned()).or_default().insert(r.name.clone(), choice);
+            self.settings.save();
+        }
+    }
+
     pub fn graph_branch_menu(&mut self, row: &BranchRow) -> Vec<MenuItem> {
         let BranchRowKind::Ref(r) = &row.kind else { return Vec::new() };
         self.graph_ref_menu(&r.clone())
@@ -747,6 +834,10 @@ impl App {
     pub fn graph_ref_menu(&mut self, r: &GitRef) -> Vec<MenuItem> {
         let Some(id) = self.git_graph.project else { return Vec::new() };
         let mut items = Vec::new();
+        let favorite_title = if self.git_graph.is_favorite(r) { l("Remove from Favorites", "取消收藏") } else { l("Add to Favorites", "添加到收藏") };
+        let target = r.clone();
+        items.push(MenuItem::new(favorite_title, move |app| app.toggle_graph_favorite(&target)));
+        items.push(MenuItem::separator());
         let short = r.short_name.clone();
         if !(r.kind == RefKind::Local && r.is_head) {
             let title = if r.kind == RefKind::Tag { l("Checkout Tag…", "检出标签…") } else { l("Checkout", "检出") };
@@ -900,6 +991,113 @@ mod tests {
             is_head: false,
             date: 0,
         }
+    }
+
+    #[test]
+    fn idea_order_pins_current_and_favorites_then_groups_then_natural_names() {
+        let mut g = GitGraph::default();
+        g.refs = ["test10", "release/v1", "zeta", "main", "test2", "feature/task10", "develop", "feature/task2"].iter().map(|name| branch(name, None)).collect();
+        g.refs[6].is_head = true;
+        g.favorite_overrides.insert("refs/heads/zeta".into(), true);
+        let ids = |g: &GitGraph| g.branch_rows().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let expected = vec!["scope:all", "section:local", "ref:refs/heads/develop", "ref:refs/heads/main", "ref:refs/heads/zeta", "group:local:feature", "group:local:release", "ref:refs/heads/test2", "ref:refs/heads/test10"];
+        assert_eq!(ids(&g), expected);
+        g.refs.reverse();
+        assert_eq!(ids(&g), expected);
+        g.expanded_paths.insert("local:feature".into());
+        let nested: Vec<_> = ids(&g).into_iter().filter(|id| id.starts_with("ref:refs/heads/feature/")).collect();
+        assert_eq!(nested, vec!["ref:refs/heads/feature/task2", "ref:refs/heads/feature/task10"]);
+        g.favorite_overrides.insert("refs/heads/main".into(), false);
+        let rows = ids(&g);
+        assert!(rows.iter().position(|id| id == "ref:refs/heads/main") > rows.iter().position(|id| id == "group:local:release"));
+    }
+
+    #[test]
+    fn favorite_defaults_are_branch_names_and_overrides_use_full_refs() {
+        let mut g = GitGraph::default();
+        for name in ["main", "master"] {
+            let local = branch(name, None);
+            assert!(g.is_favorite(&local));
+            let remote = GitRef { name: format!("refs/remotes/origin/{name}"), kind: RefKind::Remote, ..local.clone() };
+            assert!(g.is_favorite(&remote));
+            assert!(!g.is_favorite(&branch(&format!("feature/{name}"), None)));
+            let tag = GitRef { name: format!("refs/tags/{name}"), kind: RefKind::Tag, ..local };
+            assert!(!g.is_favorite(&tag));
+        }
+        g.favorite_overrides.insert("refs/heads/main".into(), false);
+        assert!(!g.is_favorite(&branch("main", None)));
+    }
+
+    #[test]
+    fn origin_opens_by_default_but_its_subgroups_and_other_remotes_stay_closed() {
+        let mut g = GitGraph::default();
+        g.refs = ["origin/main", "origin/feature/task", "upstream/main"].iter().map(|name| GitRef {
+            name: format!("refs/remotes/{name}"), short_name: (*name).into(), kind: RefKind::Remote,
+            ..branch(name, None)
+        }).collect();
+        let rows = g.branch_rows();
+        for (id, depth) in [("section:remote", 0), ("group:remote:origin", 1), ("group:remote:upstream", 1), ("group:remote:origin/feature", 2), ("ref:refs/remotes/origin/main", 2)] {
+            assert_eq!(rows.iter().find(|r| r.id == id).unwrap().depth, depth, "{id}");
+        }
+        assert!(rows.iter().any(|r| r.id == "ref:refs/remotes/origin/main"));
+        assert!(rows.iter().any(|r| r.id == "group:remote:origin/feature"));
+        assert!(!rows.iter().any(|r| r.id == "ref:refs/remotes/origin/feature/task"));
+        assert!(!rows.iter().any(|r| r.id == "ref:refs/remotes/upstream/main"));
+        g.expanded_paths.remove("remote:origin");
+        g.reveal_head_path();
+        assert!(!g.branch_rows().iter().any(|r| r.id == "ref:refs/remotes/origin/main"));
+        g.branch_filter.text = "origin/main".into();
+        assert!(g.branch_rows().iter().any(|r| r.id == "ref:refs/remotes/origin/main"));
+        g.branch_filter.text.clear();
+        assert!(!g.branch_rows().iter().any(|r| r.id == "ref:refs/remotes/origin/main"));
+    }
+
+    #[test]
+    fn disambiguated_short_names_do_not_add_namespace_groups() {
+        let mut g = GitGraph::default();
+        g.refs = vec![GitRef { short_name: "heads/release/2026/v1".into(), is_head: true, ..branch("release/2026/v1", None) }];
+        g.reveal_head_path();
+        assert!(g.expanded_paths.contains("local:release/2026"));
+        assert_eq!(g.branch_rows().last().unwrap().id, "ref:refs/heads/release/2026/v1");
+    }
+
+    #[test]
+    fn paths_default_closed_except_head_and_refresh_respects_manual_collapse() {
+        let mut g = GitGraph::default();
+        g.refs = vec![branch("release/2026/v1", None), branch("plain", None), GitRef { is_head: true, ..branch("feature/team/task", None) }, branch("release/2025/v2", None)];
+        g.reveal_head_path();
+        assert_eq!(g.branch_rows().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["scope:all", "section:local", "group:local:feature", "group:local:feature/team", "ref:refs/heads/feature/team/task", "group:local:release", "ref:refs/heads/plain"]);
+        let rows = g.branch_rows();
+        let group = rows.iter().find(|r| r.id == "group:local:release").unwrap();
+        assert!(!group.is_selectable());
+        assert!(matches!(group.kind, BranchRowKind::Group { count: 2, expanded: false, .. }));
+        g.expanded_paths.remove("local:feature");
+        g.reveal_head_path();
+        assert!(!g.expanded_paths.contains("local:feature"));
+        g.refs[2].is_head = false;
+        g.refs[0].is_head = true;
+        g.reveal_head_path();
+        assert!(g.expanded_paths.contains("local:release/2026"));
+    }
+
+    #[test]
+    fn search_reveals_paths_and_restores_collapse_with_namespaces_separate() {
+        let mut g = GitGraph::default();
+        let local = branch("origin/team/task", None);
+        g.refs = vec![local.clone(), GitRef { kind: RefKind::Remote, name: "refs/remotes/origin/team/task".into(), ..local.clone() }, GitRef { kind: RefKind::Tag, name: "refs/tags/origin/team/task".into(), ..local }];
+        g.expanded_paths.insert("local:origin".into());
+        assert!(g.branch_rows().iter().any(|r| r.id == "group:remote:origin/team"));
+        assert!(!g.branch_rows().iter().any(|r| r.id == "group:tags:origin"));
+        for query in ["ORIGIN/team", "task"] {
+            g.branch_filter.text = query.into();
+            let rows = g.branch_rows();
+            assert_eq!(rows.iter().filter(|r| matches!(r.kind, BranchRowKind::Ref(_))).count(), 3);
+            assert_eq!(rows.iter().find(|r| r.id == "ref:refs/heads/origin/team/task").unwrap().depth, 2);
+        }
+        g.branch_filter.text.clear();
+        assert!(!g.branch_rows().iter().any(|r| matches!(r.kind, BranchRowKind::Ref(_))));
+        assert_eq!(g.expanded_paths.len(), 2);
+        assert!(g.collapsed_sections.contains("tags"));
     }
 
     #[test]

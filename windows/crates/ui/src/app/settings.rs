@@ -197,6 +197,8 @@ pub struct Settings {
     /// The most a commit's message may take of those details, as the user dragged the line under it (unscaled); None
     /// shares them out by itself.
     pub log_message_height: Option<f32>,
+    /// Repository path → full ref name → explicit choice, including unstarred defaults.
+    pub branch_favorites: HashMap<String, HashMap<String, bool>>,
     /// The Git graph dropdown over the whole window (its Maximize button).
     pub git_graph_maximized: bool,
     /// How wide the Git graph's branch list is, as the user dragged it (unscaled); None is the usual width.
@@ -332,6 +334,7 @@ impl Default for Settings {
             projects_height: None,
             log_details_height: None,
             log_message_height: None,
+            branch_favorites: HashMap::new(),
             git_graph_maximized: false,
             git_graph_branches_width: None,
             git_graph_details: true,
@@ -369,6 +372,17 @@ impl Default for Settings {
     }
 }
 
+// Encode both components so spaces, Unicode and '=' in repository paths round-trip through INI keys.
+fn encode_favorite_key(text: &str) -> String {
+    text.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_favorite_key(text: &str) -> Option<String> {
+    if text.len() % 2 != 0 || !text.is_ascii() { return None; }
+    let bytes: Option<Vec<u8>> = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
+    String::from_utf8(bytes?).ok()
+}
+
 impl Settings {
     /// Reads the settings in `file`; missing or unreadable values keep their defaults.
     pub fn load(file: &Path) -> Settings {
@@ -389,6 +403,13 @@ impl Settings {
                 "shortcut" => {
                     let (id, keys) = v.split_once(' ').unwrap_or((v, ""));
                     s.shortcuts.push((id.to_string(), keys.trim().to_string()));
+                }
+                _ if k.starts_with("branchFavorite.") => {
+                    if let Some((repo, reference)) = k[15..].split_once('.') {
+                        if let (Some(repo), Some(reference), Ok(choice)) = (decode_favorite_key(repo), decode_favorite_key(reference), v.parse::<bool>()) {
+                            s.branch_favorites.entry(repo).or_default().insert(reference, choice);
+                        }
+                    }
                 }
                 _ => {
                     map.insert(k, v);
@@ -548,6 +569,11 @@ impl Settings {
         if let Some(v) = self.log_message_height {
             put("logMessageHeight", v.to_string());
         }
+        for (repo, refs) in &self.branch_favorites {
+            for (reference, choice) in refs {
+                put(&format!("branchFavorite.{}.{}", encode_favorite_key(repo), encode_favorite_key(reference)), choice.to_string());
+            }
+        }
         put("gitGraphMaximized", self.git_graph_maximized.to_string());
         if let Some(v) = self.git_graph_branches_width {
             put("gitGraphBranchesWidth", v.to_string());
@@ -676,6 +702,28 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_round_trip_per_repository_and_preserve_explicit_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.ini");
+        let mut s = Settings::load(&file);
+        let repo = "/tmp/项目 = one".to_string();
+        s.branch_favorites.insert(repo.clone(), [("refs/heads/main".into(), false), ("refs/heads/feature/task".into(), true)].into_iter().collect());
+        s.branch_favorites.insert("ssh://user@host/repo".into(), [("refs/heads/main".into(), true)].into_iter().collect());
+        s.save();
+        let restored = Settings::load(&file);
+        assert_eq!(restored.branch_favorites, s.branch_favorites);
+        assert_eq!(restored.branch_favorites[&repo]["refs/heads/main"], false);
+        let mut other = Settings::load(&file);
+        other.branch_favorites.entry("other".into()).or_default().insert("refs/tags/v1".into(), true);
+        other.save();
+        s.branch_favorites.get_mut(&repo).unwrap().insert("refs/heads/main".into(), true);
+        s.save();
+        let merged = Settings::load(&file);
+        assert!(merged.branch_favorites["other"]["refs/tags/v1"]);
+        assert!(merged.branch_favorites[&repo]["refs/heads/main"]);
+    }
 
     #[test]
     fn round_trips() {

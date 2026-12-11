@@ -176,6 +176,8 @@ final class Settings {
     /// The most a commit's message may take of those details, as the user dragged the line under it; nil shares them
     /// out by itself.
     var logMessageHeight: Double?
+    /// Repository key → full ref name → explicit favorite choice (including unstarred defaults).
+    var branchFavorites: [String: [String: Bool]] = [:]
     /// The Git graph dropdown over the whole window (its Maximize button).
     var gitGraphMaximized: Bool
     /// How wide the Git graph's branch list is, as the user dragged it; nil is the usual width.
@@ -277,6 +279,7 @@ final class Settings {
         }
         aiCommand = defaults.string(forKey: "aiCommand").flatMap { $0.isEmpty ? nil : $0 }
         networkProxy = defaults.string(forKey: "networkProxy").flatMap { $0.isEmpty ? nil : $0 }
+        branchFavorites = defaults.dictionary(forKey: "branchFavorites") as? [String: [String: Bool]] ?? [:]
         shortcuts = defaults.dictionary(forKey: "shortcuts") as? [String: String] ?? [:]
     }
 
@@ -328,6 +331,7 @@ final class Settings {
         defaults.set(authorAvatars.rawValue, forKey: "authorAvatars")
         defaults.set(logDetailsHeight, forKey: "logDetailsHeight")
         defaults.set(logMessageHeight, forKey: "logMessageHeight")  // nil removes the key
+        defaults.set(branchFavorites, forKey: "branchFavorites")
         defaults.set(gitGraphMaximized, forKey: "gitGraphMaximized")
         defaults.set(gitGraphBranchesWidth, forKey: "gitGraphBranchesWidth")  // nil removes the key
         defaults.set(gitGraphDetails, forKey: "gitGraphDetails")
