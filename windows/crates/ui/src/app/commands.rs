@@ -335,6 +335,11 @@ pub fn default_commands(app: &App) -> Vec<Command> {
             .key(Char(']'), CTRL_ALT),
         Command::new("nav.prevProject", l("Previous Project", "上一个项目"), Icon::ChevronRight, Navigate, |a| a.select_project_offset(-1))
             .key(Char('['), CTRL_ALT),
+        // As in a browser, while the projects show as tabs (#64); else the keys go on to the view with the keyboard.
+        Command::new("nav.nextTab", l("Next Project Tab", "下一个项目标签"), Icon::ArrowRight, Navigate, |a| a.select_tab_offset(1))
+            .key(Key::PageDown, CTRL),
+        Command::new("nav.prevTab", l("Previous Project Tab", "上一个项目标签"), Icon::ArrowLeft, Navigate, |a| a.select_tab_offset(-1))
+            .key(Key::PageUp, CTRL),
         Command::new("help.keymap", l("Keymap…", "快捷键…"), Icon::Keyboard, Navigate, |a| a.present(Popup::Keymap))
             .key(Char('/'), CTRL)
             .sep(),
@@ -424,6 +429,14 @@ fn terminal_keeps(key: Key, mods: Modifiers) -> bool {
         (true, false, true) => matches!(key, Key::Char('c') | Key::Char('v')),
         (true, true, _) => false,
         (false, true, _) => !matches!(key, Key::Char('0'..='9') | Key::Left | Key::Right | Key::F(_)),
+        _ => true,
+    }
+}
+
+/// Whether a command can run now; while it can't, its keys go on to the view with the keyboard.
+fn ready(app: &App, id: &str) -> bool {
+    match id {
+        "nav.nextTab" | "nav.prevTab" => app.uses_tabs(),
         _ => true,
     }
 }
@@ -529,6 +542,9 @@ pub fn handle_shortcuts(app: &mut App, ui: &mut Ui) {
     }
     let list = commands(app);
     let Some(command) = list.iter().find(|c| c.matches(key, mods)) else { return };
+    if !ready(app, command.id) {
+        return;
+    }
     ui.consume();
     app.note_action(command.id);
     (command.action)(app);

@@ -399,6 +399,11 @@ enum DebugHooks {
             } else if let number = Int(argument) {
                 manager.select(number: number)
             }
+        case "projecttabs":
+            // The project tabs in the row (#64), the one on screen marked.
+            let active = store.activeTab
+            let row = store.shownTabs.map { ($0.key == active ? "*" : "") + URL(fileURLWithPath: $0.key).lastPathComponent }
+            FileHandle.standardError.write(Data("projecttabs: uses=\(store.usesTabs) \(row.joined(separator: " "))\n".utf8))
         case "tabs":
             // The tab list as the panel shows it, the shown tab marked, and how big the shown terminal is.
             let manager = store.terminals
@@ -1706,6 +1711,8 @@ enum DebugHooks {
         if flags.contains(.option) { cgFlags.insert(.maskAlternate) }
         if flags.contains(.control) { cgFlags.insert(.maskControl) }
         if name.hasPrefix("f") && name.count > 1 || ["down", "up", "left", "right", "home", "end", "pageup", "pagedown"].contains(name) { cgFlags.insert(.maskSecondaryFn) }
+        // A real arrow key comes with the keypad flag as well.
+        if ["down", "up", "left", "right"].contains(name) { cgFlags.insert(.maskNumericPad) }
         guard let cg = CGEvent(keyboardEventSource: nil, virtualKey: key.0, keyDown: true) else { return }
         cg.flags = cgFlags
         if let event = NSEvent(cgEvent: cg) {

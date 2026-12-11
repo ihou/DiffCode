@@ -53,6 +53,25 @@ final class ProjectTabsTests: XCTestCase {
         XCTAssertEqual(store.currentProject?.key, path("shop/plugins/payments"), "the repository inside shop, not shop itself")
     }
 
+    @MainActor func testTheKeysStepThroughTheTabsInTheRowAndGoRound() throws {
+        let store = try store(["shop", "billing", "docs", "mobile"])
+        store.setAside(path("mobile"), true)
+        store.select(store.projects[0])
+        store.selectTab(offset: 1)
+        XCTAssertEqual(store.activeTab, path("billing"))
+        store.selectTab(offset: 1)
+        store.selectTab(offset: 1)
+        XCTAssertEqual(store.activeTab, path("shop"), "from the last round to the first, past the less used")
+        store.selectTab(offset: -1)
+        XCTAssertEqual(store.activeTab, path("docs"))
+        // One set aside is in the row, at its end, while it is on screen.
+        store.select(store.projects[3])
+        store.selectTab(offset: 1)
+        XCTAssertEqual(store.activeTab, path("shop"))
+        // A window of one folder keeps its list: the keys go on to the view with the keyboard.
+        XCTAssertEqual(store.commands.first { $0.id == "nav.nextTab" }?.isEnabled?(), false)
+    }
+
     @MainActor func testClosingATabShowsTheNextOneAndUndoPutsItAllBack() throws {
         let store = try store(["shop", "billing", "shop/plugins/payments", "docs"])
         store.select(store.projects[0])

@@ -77,6 +77,25 @@ extension AppStore {
         return currentProject.flatMap(tabKey(of:))
     }
 
+    /// The tabs in the row, in its order: those not set aside, and the one on screen if it is.
+    var shownTabs: [TopTab] {
+        let active = activeTab
+        return projectTabs.filter { !$0.aside || $0.key == active }
+    }
+
+    /// The tab beside the one on screen, as a browser's ⌥⌘→ and ⌥⌘← go: from the last round to the first.
+    func selectTab(offset: Int) {
+        let tabs = shownTabs
+        guard !tabs.isEmpty else { return }
+        let next: Int
+        if let at = activeTab.flatMap({ key in tabs.firstIndex { $0.key == key } }) {
+            next = ((at + offset) % tabs.count + tabs.count) % tabs.count
+        } else {
+            next = offset > 0 ? 0 : tabs.count - 1
+        }
+        pickTab(tabs[next].key)
+    }
+
     /// The sidebar's lines for a tab: its top-level line and what is under it, as the list would show them.
     func tabLines(_ key: String) -> [ProjectTree.Line] {
         var inside = false

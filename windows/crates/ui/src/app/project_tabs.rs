@@ -122,6 +122,29 @@ impl App {
         self.selected.and_then(|id| self.tab_key_of(id))
     }
 
+    /// The tabs in the row, in its order: those not set aside, and the one on screen if it is.
+    pub fn shown_tabs(&self) -> Vec<Tab> {
+        let active = self.active_tab();
+        self.project_tabs().into_iter().filter(|t| !t.aside || Some(&t.key) == active.as_ref()).collect()
+    }
+
+    /// The tab beside the one on screen, as a browser's Ctrl+PgDn and Ctrl+PgUp go: from the last round to the first.
+    pub fn select_tab_offset(&mut self, delta: i32) {
+        let tabs = self.shown_tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let count = tabs.len() as i32;
+        let active = self.active_tab();
+        let next = match tabs.iter().position(|t| Some(&t.key) == active.as_ref()) {
+            Some(at) => (at as i32 + delta).rem_euclid(count),
+            None if delta > 0 => 0,
+            None => count - 1,
+        };
+        let key = tabs[next as usize].key.clone();
+        self.pick_tab(&key);
+    }
+
     /// The sidebar's lines for a tab: its top-level line and what is under it, as the list would show them.
     pub fn tab_lines(&self, key: &str) -> Vec<project_tree::Line> {
         let mut out = Vec::new();
@@ -289,6 +312,27 @@ mod tests {
         assert_eq!(app.selected, Some(3));
         app.pick_tab(&shop);
         assert_eq!(app.selected, Some(2), "the repository inside shop, not shop itself");
+    }
+
+    #[test]
+    fn the_keys_step_through_the_tabs_in_the_row_and_go_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut app = app_with(base, &["shop", "billing", "docs", "mobile"]);
+        app.settings.inactive = vec![base.join("mobile")];
+        let name = |app: &App| app.current_project().map(|p| p.name.clone());
+        app.select(1);
+        app.select_tab_offset(1);
+        assert_eq!(name(&app).as_deref(), Some("billing"));
+        app.select_tab_offset(1);
+        app.select_tab_offset(1);
+        assert_eq!(name(&app).as_deref(), Some("shop"), "from the last round to the first, past the less used");
+        app.select_tab_offset(-1);
+        assert_eq!(name(&app).as_deref(), Some("docs"));
+        // One set aside is in the row, at its end, while it is on screen.
+        app.select(4);
+        app.select_tab_offset(1);
+        assert_eq!(name(&app).as_deref(), Some("shop"));
     }
 
     #[test]
