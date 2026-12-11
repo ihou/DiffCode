@@ -908,6 +908,22 @@ enum DebugHooks {
             // "graphbranches:320" sets the branch list's width as a drag would; "graphbranches:reset" as a double-click.
             store.settings.gitGraphBranchesWidth = Double(argument)
             store.settings.save()
+        case "graphfavorites":
+            let names = store.gitGraph.refs.filter { store.gitGraph.isFavorite($0) }.map(\.name).sorted()
+            FileHandle.standardError.write(Data("graphfavorites: \(names.joined(separator: " "))\n".utf8))
+        case "graphbranchfocus": store.gitGraph.focusBranches()
+        case "graphfavorite":
+            if let ref = store.gitGraph.refs.first(where: { $0.name == argument }) { store.gitGraph.toggleFavorite(ref) }
+        case "graphbranchfilter":
+            store.gitGraph.branchFilter = argument
+        case "graphgroup":
+            // "graphgroup:local:feature/team" toggles a path exactly as a group-row click.
+            if let row = store.gitGraph.branchRows.first(where: { $0.id == "group:" + argument || $0.id == "section:" + argument }) {
+                store.gitGraph.pick(row)
+            }
+        case "graphbranchrows":
+            let rows = store.gitGraph.branchRows.map { "\($0.depth):\($0.id)" }
+            FileHandle.standardError.write(Data("graphbranchrows: \(rows.joined(separator: " "))\n".utf8))
         case "graphscope":
             // "graphscope:all", or a full ref name: as a click on that row of the branch list.
             let id = argument == "all" ? "scope:all" : (argument == "head" ? "scope:head" : "ref:" + argument)

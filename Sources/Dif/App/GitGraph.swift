@@ -20,15 +20,18 @@ final class GitGraphModel {
     struct BranchRow: Identifiable, Equatable {
         enum Kind: Equatable {
             case section(key: String, title: String, count: Int, expanded: Bool)
+            case group(key: String, title: String, count: Int, expanded: Bool)
             case scope(Scope, title: String, symbol: String)
             case ref(GitRef)
         }
 
         var id: String
         var kind: Kind
+        var depth: Int = 0
 
         var isSelectable: Bool {
             if case .section = kind { return false }
+            if case .group = kind { return false }
             return true
         }
     }
@@ -44,7 +47,9 @@ final class GitGraphModel {
     /// The repository the graph shows, to read a commit's whole message from.
     var repositoryURL: URL? { projectID.flatMap { store?.project($0) }?.url }
     var scope: Scope = .all
-    var refs: [GitRef] = []
+    var refs: [GitRef] = [] {
+        didSet { revealHeadPath() }
+    }
     /// The branches checked out in the repository's work trees ("refs/heads/x"), read with `refs`.
     @ObservationIgnored var checkedOut: Set<String> = []
     /// The repository's remotes and where each is ("origin" → its URL), read with `refs`, for the branches' menus.
@@ -71,6 +76,9 @@ final class GitGraphModel {
     var selectedBranchIDs: Set<String> = []
     var branchFilter = ""
     var collapsedSections: Set<String> = ["tags"]
+    var favoriteOverrides: [String: Bool] = [:]
+    var expandedPaths: Set<String> = ["remote:origin"]
+    private var revealedHead: String?
     var graphFocusToken = 2_000_000
     var branchFocusToken = 3_000_000
 
@@ -132,6 +140,9 @@ final class GitGraphModel {
             selectedBranchID = "scope:all"
             selectedCommitID = nil
             branchFilter = ""
+            collapsedSections = ["tags"]
+            expandedPaths = ["remote:origin"]
+            revealedHead = nil
             refs = []
             rows = []
             commits = []
@@ -144,6 +155,7 @@ final class GitGraphModel {
             identity = nil
             details = nil
         }
+        favoriteOverrides = (store?.settings ?? Settings.shared).branchFavorites[project.key] ?? [:]
         dropSearch()
         reloadRefs()
         load(reset: true)
@@ -184,6 +196,9 @@ final class GitGraphModel {
         switch row.kind {
         case .section(let key, _, _, _):
             if collapsedSections.contains(key) { collapsedSections.remove(key) } else { collapsedSections.insert(key) }
+        case .group(let key, _, _, _):
+            guard branchFilter.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+            if expandedPaths.contains(key) { expandedPaths.remove(key) } else { expandedPaths.insert(key) }
         case .scope(let scope, _, _):
             setScope(scope, branchID: row.id)
         case .ref(let ref):
@@ -543,6 +558,10 @@ final class GitGraphModel {
     /// A branch's or tag's right-click menu: what changed since it, compared with the working tree.
     func refMenu(_ ref: GitRef) -> NSMenu {
         let menu = NSMenu()
+        menu.addItem(ClosureMenuItem(isFavorite(ref) ? L("Remove from Favorites", "取消收藏") : L("Add to Favorites", "添加到收藏")) { [weak self] in
+            self?.toggleFavorite(ref)
+        })
+        menu.addItem(.separator())
         if !(ref.kind == .local && ref.isHead) {
             let title = ref.kind == .tag ? L("Checkout Tag…", "检出标签…") : L("Checkout", "检出")
             menu.addItem(ClosureMenuItem(title) { [weak self] in self?.checkout(ref) })
@@ -591,6 +610,89 @@ final class GitGraphModel {
 
     // MARK: Branch list
 
+    func isFavorite(_ row: BranchRow) -> Bool {
+        guard case .ref(let ref) = row.kind else { return false }
+        return isFavorite(ref)
+    }
+
+    func isFavorite(_ ref: GitRef) -> Bool {
+        if let choice = favoriteOverrides[ref.name] { return choice }
+        let parts = pathName(ref).split(separator: "/")
+        let branch = ref.kind == .remote ? parts.dropFirst().joined(separator: "/") : pathName(ref)
+        return ref.kind != .tag && ["main", "master"].contains(branch)
+    }
+
+    func toggleFavorite(_ ref: GitRef) {
+        favoriteOverrides[ref.name] = !isFavorite(ref)
+        if let store, let root {
+            store.settings.branchFavorites[root.projectKey] = favoriteOverrides
+            store.settings.save()
+        }
+    }
+
+    /// Git's disambiguated short name can include "heads/" or "tags/" when names collide.
+    private func pathName(_ ref: GitRef) -> String {
+        let prefix: String
+        switch ref.kind {
+        case .local: prefix = "refs/heads/"
+        case .remote: prefix = "refs/remotes/"
+        case .tag: prefix = "refs/tags/"
+        }
+        return ref.name.hasPrefix(prefix) ? String(ref.name.dropFirst(prefix.count)) : ref.shortName
+    }
+
+    /// Only a new checkout opens its ancestors; refreshing respects manual collapses.
+    private func revealHeadPath() {
+        let head = refs.first { $0.kind == .local && $0.isHead }
+        guard head?.name != revealedHead else { return }
+        revealedHead = head?.name
+        guard let head else { return }
+        let parts = pathName(head).split(separator: "/").map(String.init)
+        for depth in 1..<parts.count {
+            expandedPaths.insert("local:" + parts.prefix(depth).joined(separator: "/"))
+        }
+    }
+
+    private func pathRows(_ refs: [GitRef], section: String, depth: Int, filtering: Bool) -> [BranchRow] {
+        // Sort siblings by status and node kind, then by natural name; never mix directories with ordinary refs.
+        var order: [String] = []
+        var groups: [String: [GitRef]] = [:]
+        for ref in refs {
+            let parts = pathName(ref).split(separator: "/").map(String.init)
+            let key = parts.prefix(depth + 1).joined(separator: "/")
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(ref)
+        }
+        func rank(_ path: String) -> Int {
+            guard let ref = groups[path]?.first else { return 3 }
+            if pathName(ref).split(separator: "/").count > depth + 1 { return 2 }
+            if ref.kind == .local && ref.isHead { return 0 }
+            return isFavorite(ref) ? 1 : 3
+        }
+        order.sort {
+            let a = rank($0), b = rank($1)
+            if a != b { return a < b }
+            let comparison = $0.localizedStandardCompare($1)
+            return comparison == .orderedSame ? $0 < $1 : comparison == .orderedAscending
+        }
+        // Remote names sit one level inside the Remote category; path indices stay unchanged.
+        let rowDepth = depth + (section == "remote" ? 1 : 0)
+        var rows: [BranchRow] = []
+        for path in order {
+            guard let children = groups[path], let first = children.first else { continue }
+            let parts = pathName(first).split(separator: "/")
+            if parts.count == depth + 1 {
+                rows.append(BranchRow(id: "ref:" + first.name, kind: .ref(first), depth: rowDepth))
+            } else {
+                let key = section + ":" + path
+                let expanded = filtering || expandedPaths.contains(key)
+                rows.append(BranchRow(id: "group:" + key, kind: .group(key: key, title: String(parts[depth]), count: children.count, expanded: expanded), depth: rowDepth))
+                if expanded { rows += pathRows(children, section: section, depth: depth + 1, filtering: filtering) }
+            }
+        }
+        return rows
+    }
+
     var branchRows: [BranchRow] {
         let needle = branchFilter.trimmingCharacters(in: .whitespaces).lowercased()
         let matching = needle.isEmpty ? refs : refs.filter { $0.shortName.lowercased().contains(needle) }
@@ -606,15 +708,14 @@ final class GitGraphModel {
             ("tags", L("Tags", "标签"), .tag),
         ]
         for (key, title, kind) in sections {
-            var list = matching.filter { $0.kind == kind }
+            let list = matching.filter { $0.kind == kind }
             guard !list.isEmpty else { continue }
-            // The checked-out branch first; the rest stay newest first, as for-each-ref sorted them.
-            if let head = list.firstIndex(where: \.isHead) { list.insert(list.remove(at: head), at: 0) }
+
             // While filtering, every section with a match is open.
             let expanded = !needle.isEmpty || !collapsedSections.contains(key)
             rows.append(BranchRow(id: "section:" + key, kind: .section(key: key, title: title, count: list.count, expanded: expanded)))
             if expanded {
-                rows += list.map { BranchRow(id: "ref:" + $0.name, kind: .ref($0)) }
+                rows += pathRows(list, section: key, depth: 0, filtering: !needle.isEmpty)
             }
         }
         return rows

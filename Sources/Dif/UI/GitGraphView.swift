@@ -245,6 +245,11 @@ private struct BranchList: View {
                          focusToken: model.branchFocusToken, name: "branches", rowHeight: 26,
                          onKey: { event, _ in
                              switch event.keyCode {
+                             case 49 where event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty: // Space toggles the favorite.
+                                 if let row = rows.first(where: { $0.id == model.selectedBranchID }), case .ref(let ref) = row.kind {
+                                     model.toggleFavorite(ref)
+                                 }
+                                 return true
                              case 48, 124: // ⇥ or →: over to the commits
                                  model.focusGraph()
                                  return true
@@ -256,7 +261,7 @@ private struct BranchList: View {
                          onDoubleClick: { row in if case .ref(let ref) = row.kind { model.checkout(ref) } },
                          canSelect: { $0.isSelectable },
                          menu: { row in model.branchMenu(for: row) }) { row, _, _ in
-                BranchRowView(row: row, neverPushed: model.isNeverPushed(row))
+                BranchRowView(row: row, neverPushed: model.isNeverPushed(row), favorite: model.isFavorite(row))
             }
         }
     }
@@ -266,6 +271,7 @@ private struct BranchRowView: View {
     var row: GitGraphModel.BranchRow
     /// A local branch with no upstream whose commits no remote has (#82).
     var neverPushed = false
+    var favorite = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -282,6 +288,16 @@ private struct BranchRowView: View {
                     .foregroundStyle(Color.difText3)
                 Text("\(count)").font(.ui(size: 10.5)).foregroundStyle(Color.difText3)
                 Spacer(minLength: 0)
+            case .group(_, let title, let count, let expanded):
+                Image(systemName: "chevron.right")
+                    .font(.ui(size: 8, weight: .bold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .frame(width: UI.s(10))
+                Image(systemName: expanded ? "folder.fill" : "folder")
+                    .font(.ui(size: 10.5)).frame(width: UI.s(16))
+                Text(title).font(.ui(size: 12.5)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Text("\(count)").font(.ui(size: 10.5))
             case .scope(_, let title, let symbol):
                 Image(systemName: symbol)
                     .font(.ui(size: 11))
@@ -295,12 +311,16 @@ private struct BranchRowView: View {
                     .font(.ui(size: 10.5, weight: ref.isHead ? .bold : .regular))
                     .foregroundStyle(ref.isHead ? Color.difAdded : Color.difText3)
                     .frame(width: UI.s(16))
-                Text(ref.shortName)
+                Text(ref.shortName.split(separator: "/").last.map(String.init) ?? ref.shortName)
                     .font(.ui(size: 12.5, weight: ref.isHead ? .semibold : .regular))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
+                if favorite {
+                    Image(systemName: "star.fill").font(.ui(size: 10.5)).foregroundStyle(Color.difText2)
+                        .help(L("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消"))
+                }
                 if ref.ahead > 0 { Text("↑\(ref.ahead)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2) }
                 if ref.behind > 0 { Text("↓\(ref.behind)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2) }
                 if ref.upstreamGone {
@@ -309,6 +329,8 @@ private struct BranchRowView: View {
                 if neverPushed { UnpushedMark() }
             }
         }
+        .foregroundStyle(Color.difText3)
+        .padding(.leading, UI.s(Double(row.depth) * 16))
         .padding(.horizontal, 12)
         .help(help)
     }
@@ -324,7 +346,7 @@ private struct BranchRowView: View {
 
     private var help: String {
         guard case .ref(let ref) = row.kind else { return "" }
-        var lines = [ref.shortName]
+        var lines = [ref.shortName, favorite ? L("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消") : L("Space or right-click to add to favorites", "按空格或右键添加到收藏")]
         if let upstream = ref.upstream {
             lines.append(ref.upstreamGone ? L("Upstream \(upstream) is gone", "上游 \(upstream) 已不存在") : L("Tracking \(upstream)", "跟踪 \(upstream)"))
         }

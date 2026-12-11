@@ -207,9 +207,10 @@ fn branch_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
     let view = ListView::new(list_id, area, t.s(26.0), &row_ids, selected.as_deref()).selectable(&selectable).multi(&picked);
     // Local branches no remote has yet (#82).
     let never: Vec<bool> = rows.iter().map(|r| app.is_never_pushed(r)).collect();
-    let result = components::list(ui, mem, view, |ui, i, r, _, _| branch_row(ui, &rows[i], r, never[i]));
+    let favorites: Vec<bool> = rows.iter().map(|r| match &r.kind { BranchRowKind::Ref(reference) => app.git_graph.is_favorite(reference), _ => false }).collect();
+    let result = components::list(ui, mem, view, |ui, i, r, _, _| branch_row(ui, &rows[i], r, never[i], favorites[i]));
     app.git_graph.branch_scroll = vs.list(Id::new("graph-branches-memory")).scroll;
-    branch_tip(ui, vs, area, &rows, &never);
+    branch_tip(ui, vs, area, &rows, &never, &favorites);
 
     if let Some(Some(id)) = &result.select {
         if let Some(row) = rows.iter().find(|r| &r.id == id) {
@@ -237,6 +238,12 @@ fn branch_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
         }
     }
     if let Some((key, mods, _)) = result.key {
+        if key == Key::Space && mods.none() {
+            if let Some(row) = rows.iter().find(|r| Some(&r.id) == app.git_graph.selected_branch_id.as_ref()) {
+                if let BranchRowKind::Ref(reference) = &row.kind { app.toggle_graph_favorite(reference); }
+            }
+            ui.consume();
+        }
         if (key == Key::Tab || key == Key::Right) && mods.none() {
             ui.consume();
             ui.focus(ids::graph());
@@ -244,9 +251,11 @@ fn branch_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
     }
 }
 
-fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool) {
+fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool, favorite: bool) {
     let t = ui.theme;
     let r = rect.inset_xy(t.s(12.0), 0.0);
+    let indent = t.s(row.depth as f32 * 16.0);
+    let r = Rect::new(r.x + indent, r.y, (r.w - indent).max(0.0), r.h);
     let cy = r.center().y;
     match &row.kind {
         BranchRowKind::Section { title, count, expanded, .. } => {
@@ -260,6 +269,15 @@ fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool) {
             ui.label_with(Rect::new(x, r.y, w + 1.0, r.h), &upper, font, t.text3, Align::Left, Overflow::Clip);
             ui.label(Rect::new(x + w + t.s(6.0), r.y, t.s(40.0), r.h), &count.to_string(), t.font(10.5), t.text3);
         }
+        BranchRowKind::Group { title, count, expanded, .. } => {
+            let arrow = if *expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+            ui.icon(arrow, Rect::new(r.x, cy - t.s(4.0), t.s(8.0), t.s(8.0)), t.text3);
+            ui.icon(if *expanded { Icon::FolderOpen } else { Icon::Folder }, Rect::new(r.x + t.s(16.0), cy - t.s(6.0), t.s(12.0), t.s(12.0)), t.text3);
+            let count = count.to_string();
+            let w = ui.text_width(&count, t.font(10.5)).ceil();
+            ui.label_with(Rect::new(r.x + t.s(34.0), r.y, (r.w - t.s(40.0) - w).max(0.0), r.h), title, t.font(12.5), t.text3, Align::Left, Overflow::EllipsisMiddle);
+            ui.label(Rect::new(r.right() - w, r.y, w + 1.0, r.h), &count, t.font(10.5), t.text3);
+        }
         BranchRowKind::Scope { title, icon, .. } => {
             let s = t.s(13.0);
             ui.icon(*icon, Rect::new(r.x + t.s(1.5), cy - s / 2.0, s, s), t.text2);
@@ -272,6 +290,11 @@ fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool) {
             let (icon, color) = ref_icon(ui, gr);
             ui.icon(icon, Rect::new(x0 + t.s(2.0), cy - s / 2.0, s, s), color);
             let mut right = r.right();
+            if favorite {
+                let size = t.s(11.0);
+                ui.icon(Icon::Star, Rect::new(right - size, cy - size / 2.0, size, size), t.text2);
+                right -= size + t.s(6.0);
+            }
             if gr.upstream_gone {
                 let gs = t.s(11.0);
                 // A cloud struck through: the upstream is gone.
@@ -292,7 +315,7 @@ fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool) {
             }
             let x = x0 + t.s(22.0);
             let font = t.font_w(12.5, if gr.is_head { Weight::Semibold } else { Weight::Regular });
-            ui.label_with(Rect::new(x, r.y, (right - x - t.s(4.0)).max(0.0), r.h), &gr.short_name, font, t.text, Align::Left, Overflow::EllipsisMiddle);
+            ui.label_with(Rect::new(x, r.y, (right - x - t.s(4.0)).max(0.0), r.h), gr.short_name.rsplit('/').next().unwrap_or(&gr.short_name), font, t.text, Align::Left, Overflow::EllipsisMiddle);
         }
     }
 }
@@ -310,10 +333,10 @@ fn ref_icon(ui: &Ui, r: &GitRef) -> (Icon, Color) {
     (icon, t.text3)
 }
 
-fn branch_tip(ui: &mut Ui, vs: &mut ViewState, area: Rect, rows: &[BranchRow], never: &[bool]) {
+fn branch_tip(ui: &mut Ui, vs: &mut ViewState, area: Rect, rows: &[BranchRow], never: &[bool], favorites: &[bool]) {
     let Some((i, rect)) = hovered_row(ui, vs, area, Id::new("graph-branches-memory"), rows.len(), ui.theme.s(26.0)) else { return };
     let BranchRowKind::Ref(r) = &rows[i].kind else { return };
-    let mut lines = vec![r.short_name.clone()];
+    let mut lines = vec![r.short_name.clone(), if favorites[i] { l("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消") } else { l("Space or right-click to add to favorites", "按空格或右键添加到收藏") }];
     if let Some(up) = &r.upstream {
         lines.push(if r.upstream_gone { lf!("Upstream {up} is gone", "上游 {up} 已不存在") } else { lf!("Tracking {up}", "跟踪 {up}") });
     }
