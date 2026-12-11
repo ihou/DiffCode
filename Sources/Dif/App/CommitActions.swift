@@ -149,6 +149,8 @@ extension AppStore {
     /// Commits the ticked files of `project` (lines left out of a file stay out), then brings its lists up to date.
     /// Returns the commit and how many files went in part.
     func commitTicked(in project: Project, message: String, amend: Bool) async throws -> (WorkingTree.CommitResult, Int) {
+        // A file just ticked is being added to git: the commit waits for it, rather than racing it for the index.
+        await trackingWork?.value
         if project.isStaging {
             // The staging-area mode (#35): what the index has, as `git commit` takes it.
             let result = try await WorkingTree.commitIndex(message: message, amend: amend, in: project.url)
@@ -198,6 +200,8 @@ extension AppStore {
         Task { @MainActor [weak self, weak project] in
             guard let self, let project else { return }
             defer { project.isCommitting = false }
+            // As `commitTicked` does.
+            await self.trackingWork?.value
             do {
                 let result = try await WorkingTree.commitMerge(message: message, adding: targets, in: project.url)
                 // Undoing a merge commit would not bring the merge back, only its changes: not offered.

@@ -108,6 +108,8 @@ final class AppStore {
     @ObservationIgnored var undoStack: [UndoItem] = []
     /// One edit at a time: a second click while git is still working is ignored.
     @ObservationIgnored var isApplyingEdit = false
+    /// The last tick on a new file being carried out (`setTracked`): the next one waits for it.
+    @ObservationIgnored var trackingWork: Task<Void, Never>?
     @ObservationIgnored weak var window: NSWindow?
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?
@@ -309,6 +311,9 @@ final class AppStore {
         }
         project.onStage = { [weak self, weak project] staged, changes in
             if let self, let project { self.setStaged(staged, changes, in: project) }
+        }
+        project.onTrack = { [weak self, weak project] tracked, changes in
+            if let self, let project { self.setTracked(tracked, changes, in: project) }
         }
         project.isVisibleProvider = { [weak self] in self?.isWindowVisible ?? true }
         project.showsIgnored = settings.showIgnoredFiles

@@ -304,6 +304,9 @@ pub struct App {
     pub undo_stack: Vec<UndoItem>,
     /// One edit at a time: a second click while git is still working is ignored.
     pub is_applying_edit: bool,
+    /// Ticks on new files waiting to be carried out (`set_tracked`), and whether one is under way.
+    pub tracking: std::collections::VecDeque<staging_actions::TrackingTick>,
+    pub tracking_busy: bool,
     pub requests: Vec<PlatformRequest>,
     /// Where the keyboard goes at the start of the next frame.
     pub focus_request: Option<Id>,
@@ -438,6 +441,8 @@ impl App {
             recent: Vec::new(),
             undo_stack: Vec::new(),
             is_applying_edit: false,
+            tracking: Default::default(),
+            tracking_busy: false,
             requests: Vec::new(),
             focus_request: None,
             tree_drag: None,

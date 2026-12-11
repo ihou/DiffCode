@@ -19,17 +19,29 @@ pub struct Untracked {
 /// Stops git tracking `path`, a file or every file in a folder, and adds the line that leaves it out to the
 /// repository's `.gitignore`. The files stay on disk: their removal is staged, and committing it takes them out of the
 /// repository. None when git tracks nothing there. Undoing gives the index and `.gitignore` back.
-pub fn untrack(path: &str, is_directory: bool, root: &Path) -> Result<Option<Untracked>> {
+///
+/// With `adding_gitignore`, a `.gitignore` git does not have yet is added to it as well, so that the line leaving the
+/// files out goes into the commit with them (a tick on a new file adds it, outside the staging-area mode).
+pub fn untrack(path: &str, is_directory: bool, adding_gitignore: bool, root: &Path) -> Result<Option<Untracked>> {
     let listed = git::run(root, ["--literal-pathspecs", "ls-files", "-z", "--", path])?;
-    let paths: Vec<String> = listed.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    let mut paths: Vec<String> = listed.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     if paths.is_empty() {
         return Ok(None);
+    }
+    let files = paths.len();
+    let gitignore_is_new = git::run(root, ["--literal-pathspecs", "ls-files", "--", ".gitignore"])?.is_empty();
+    let adds_gitignore = adding_gitignore && gitignore_is_new;
+    let removed = paths.clone();
+    if adds_gitignore {
+        paths.push(".gitignore".to_string());
     }
     let before = index_entries(&paths, root)?;
     let pattern = crate::gitignore::pattern(path, is_directory);
     let record = crate::gitignore::add_patterns(&[pattern], &root.join(".gitignore"), root)?.unwrap_or_else(|| Record::new(root));
     // Out of the index only: `update-index` never touches the working tree.
-    let after = git_paths(&["update-index", "--force-remove"], &paths, root, &[]).and_then(|()| index_entries(&paths, root));
+    let after = git_paths(&["update-index", "--force-remove"], &removed, root, &[])
+        .and_then(|()| if adds_gitignore { git_paths(&["add"], &[".gitignore".to_string()], root, &[]) } else { Ok(()) })
+        .and_then(|()| index_entries(&paths, root));
     let after = match after {
         Ok(after) => after,
         Err(e) => {
@@ -41,8 +53,7 @@ pub fn untrack(path: &str, is_directory: bool, root: &Path) -> Result<Option<Unt
     };
     let mut record = record;
     record.index = Some(Box::new(IndexSnapshot { before, after }));
-    let tracked = git::run(root, ["--literal-pathspecs", "ls-files", "--", ".gitignore"])?;
-    Ok(Some(Untracked { record, files: paths.len(), gitignore_is_new: tracked.is_empty() }))
+    Ok(Some(Untracked { record, files, gitignore_is_new }))
 }
 
 /// The paths HEAD has and the index has taken out: removals staged on purpose, such as files git was told to stop
@@ -110,7 +121,7 @@ mod tests {
     }
 
     fn untrack_wish(root: &Path) -> Record {
-        let done = untrack(".wish", true, root).unwrap().expect("tracked");
+        let done = untrack(".wish", true, false, root).unwrap().expect("tracked");
         assert_eq!(done.files, 2);
         assert!(done.gitignore_is_new);
         assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "/.wish/\n");
@@ -170,17 +181,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Outside the staging-area mode a new `.gitignore` is added to git with the removals, and Undo takes it out again.
+    #[test]
+    fn a_new_gitignore_is_added_with_the_removals_when_asked() {
+        let root = repo();
+        let done = untrack(".wish", true, true, &root).unwrap().expect("tracked");
+        assert_eq!(listed(&changes(&root)), ["Added .gitignore", "Deleted .wish/config.json", "Deleted .wish/rules/a.md"]);
+        undo(&done.record);
+        done.record.discard();
+        assert_eq!(listed(&changes(&root)), ["Modified .wish/config.json", "Untracked .wish/new.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn one_file_and_what_git_does_not_track() {
         let root = repo();
         write(&root, ".gitignore", "*.log\n");
         sh(&root, &["add", ".gitignore"]);
         sh(&root, &["commit", "-q", "-m", "ignore logs"]);
-        let done = untrack("app.txt", false, &root).unwrap().expect("tracked");
+        let done = untrack("app.txt", false, false, &root).unwrap().expect("tracked");
         assert_eq!(done.files, 1);
         assert!(!done.gitignore_is_new);
         assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "*.log\n/app.txt\n");
-        assert!(untrack(".wish/new.txt", false, &root).unwrap().is_none());
+        assert!(untrack(".wish/new.txt", false, false, &root).unwrap().is_none());
         done.record.discard();
         let _ = std::fs::remove_dir_all(&root);
     }

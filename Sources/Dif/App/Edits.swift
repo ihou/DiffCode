@@ -443,18 +443,16 @@ extension AppStore {
             guard let self else { return }
             defer { self.isApplyingEdit = false }
             do {
-                guard let done = try await WorkingTree.untrack(path, isDirectory: isDirectory, in: project.url) else {
+                // A new `.gitignore` is added to git with the removals (as a tick on a new file does), so that the line
+                // leaving the files out goes in with them. Not in the staging-area mode, where what to stage is the
+                // user's: the removals are staged there, `.gitignore` is not.
+                guard let done = try await WorkingTree.untrack(path, isDirectory: isDirectory, addingGitignore: !project.isStaging,
+                                                               in: project.url) else {
                     self.showToast(L("Git does not track “\(name)”", "Git 没有跟踪“\(name)”"))
                     return
                 }
                 let summary = done.files == 1 ? L("Stopped tracking \(name)", "已停止跟踪 \(name)")
                                               : L("Stopped tracking \(name) (\(done.files) files)", "已停止跟踪 \(name)（\(done.files) 个文件）")
-                // The removals are ticked as every change is; a new `.gitignore` is ticked too, so that the line
-                // leaving the files out goes in with them. Not in the staging-area mode, where a tick stages (and
-                // would be what Undo takes back): the removals are staged there, `.gitignore` is the user's to stage.
-                if done.gitignoreIsNew, !project.isStaging {
-                    project.setIncluded(true, [FileChange(path: ".gitignore", oldPath: nil, kind: .untracked)])
-                }
                 self.pushUndo(UndoItem(record: done.record, projectID: project.id, summary: summary))
                 project.invalidateFiles()
                 project.refresh()

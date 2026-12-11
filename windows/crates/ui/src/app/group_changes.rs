@@ -575,6 +575,7 @@ impl App {
         let text = message.clone();
         self.jobs.spawn(
             move || {
+                let _turn = super::staging_actions::index_turn();
                 work.into_iter()
                     .map(|(id, url, targets, whole, partial, staging)| {
                         // In the staging-area mode (#35), what each index has.

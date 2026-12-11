@@ -212,16 +212,16 @@ impl App {
     fn set_excluded(&mut self, excluded: HashSet<ChangeLine>, change: &FileChange, all: &HashSet<ChangeLine>, id: ProjectId) {
         let Some(p) = self.project_mut(id) else { return };
         if all.is_subset(&excluded) {
-            p.set_included(false, std::slice::from_ref(change));
+            let tracking = p.set_included(false, std::slice::from_ref(change));
+            self.set_tracked(id, false, tracking);
         } else {
-            if !p.is_included(change) {
-                p.set_included(true, std::slice::from_ref(change));
-            }
+            let tracking = if p.is_included(change) { Vec::new() } else { p.set_included(true, std::slice::from_ref(change)) };
             if excluded.is_empty() {
                 p.excluded_lines.remove(&change.path);
             } else {
                 p.excluded_lines.insert(change.path.clone(), excluded);
             }
+            self.set_tracked(id, true, tracking);
         }
         self.update_commit_ticks();
     }

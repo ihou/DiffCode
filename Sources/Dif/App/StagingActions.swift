@@ -60,6 +60,38 @@ extension AppStore {
                    summary: summary, announce: false)
     }
 
+    /// Outside the staging-area mode, a tick on a new file is git's too: ticking an unversioned file adds it to git, and
+    /// it moves up among the changes; unticking a new file takes it out of git again (the file itself stays as it is).
+    /// ⌘Z takes it back. Ticks clicked quickly one after another are carried out in turn, none is dropped.
+    func setTracked(_ tracked: Bool, _ changes: [FileChange], in project: Project) {
+        let previous = trackingWork
+        trackingWork = Task { @MainActor [weak self, weak project] in
+            await previous?.value
+            guard let self, let project else { return }
+            // Still wanted: a second click may have taken the tick back while the first one was being carried out.
+            let targets = changes.filter { project.isIncluded($0) == tracked }
+            guard !targets.isEmpty else { return }
+            // One change of git at a time: a commit or a rollback that is under way finishes first.
+            while self.isApplyingEdit { try? await Task.sleep(nanoseconds: 50_000_000) }
+            self.isApplyingEdit = true
+            defer { self.isApplyingEdit = false }
+            // Adding takes the file from disk: what was just typed goes with it.
+            if tracked, !self.viewer.saveEdits() {
+                for change in targets { project.commitOverrides[change.path] = nil }
+                return
+            }
+            let name = targets.count == 1 ? targets[0].name : nil
+            let summary = tracked
+                ? (name.map { L("Added \($0) to Git", "已将 \($0) 添加到 Git") } ?? L("Added \(targets.count) files to Git", "已将 \(targets.count) 个文件添加到 Git"))
+                : (name.map { L("Took \($0) out of Git", "已取消添加 \($0)") } ?? L("Took \(targets.count) files out of Git", "已取消添加 \(targets.count) 个文件"))
+            let done = await self.applyStaging([(project, { root in
+                tracked ? try await WorkingTree.stage(targets, in: root) : try await WorkingTree.unstage(targets, in: root)
+            })], summary: summary, announce: !tracked && targets.contains { $0.worktreeState != " " })
+            // Where git said no, the tick goes back to what the file's state says.
+            if !done { for change in targets { project.commitOverrides[change.path] = nil } }
+        }
+    }
+
     /// Runs changes of the index, one repository after another, then puts them on the ⌘Z list as one step and reads the
     /// lists again.
     private func runStaging(_ work: [(Project, (URL) async throws -> WorkingTree.IndexSnapshot)], summary: String, announce: Bool) {
@@ -67,26 +99,34 @@ extension AppStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isApplyingEdit = false }
-            var parts: [UndoItem.Part] = []
-            var failure: Error?
-            for (project, run) in work {
-                do {
-                    var record = WorkingTree.Record(root: project.url)
-                    record.index = try await run(project.url)
-                    parts.append(UndoItem.Part(record: record, projectID: project.id))
-                } catch {
-                    if failure == nil { failure = error }
-                }
-                project.refresh()
-            }
-            if !parts.isEmpty { self.pushUndo(UndoItem(parts: parts, summary: summary)) }
-            if let failure {
-                self.showFailure(L("Could not change the staging area", "无法修改暂存区"), failure,
-                                 note: parts.isEmpty ? nil : L("Part of it was done. ⌘Z takes that part back.", "有一部分已经完成，按 ⌘Z 可以撤销这一部分。"))
-            } else if announce {
-                self.showUndoToast()
-            }
+            await self.applyStaging(work, summary: summary, announce: announce)
         }
+    }
+
+    /// What `runStaging` does, awaited: false when any part of it failed.
+    @discardableResult
+    private func applyStaging(_ work: [(Project, (URL) async throws -> WorkingTree.IndexSnapshot)], summary: String,
+                              announce: Bool) async -> Bool {
+        var parts: [UndoItem.Part] = []
+        var failure: Error?
+        for (project, run) in work {
+            do {
+                var record = WorkingTree.Record(root: project.url)
+                record.index = try await run(project.url)
+                parts.append(UndoItem.Part(record: record, projectID: project.id))
+            } catch {
+                if failure == nil { failure = error }
+            }
+            project.refresh()
+        }
+        if !parts.isEmpty { pushUndo(UndoItem(parts: parts, summary: summary)) }
+        if let failure {
+            showFailure(L("Could not change the staging area", "无法修改暂存区"), failure,
+                        note: parts.isEmpty ? nil : L("Part of it was done. ⌘Z takes that part back.", "有一部分已经完成，按 ⌘Z 可以撤销这一部分。"))
+            return false
+        }
+        if announce { showUndoToast() }
+        return true
     }
 
     /// After a commit, what ⌘Z would put back into the index belongs to the commit before: those steps are dropped.

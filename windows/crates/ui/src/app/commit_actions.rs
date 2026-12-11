@@ -162,6 +162,8 @@ impl App {
         let text = message.clone();
         self.jobs.spawn(
             move || {
+                // A file just ticked may be being added to git: the commit waits for it.
+                let _turn = super::staging_actions::index_turn();
                 if staging {
                     // The staging-area mode (#35): what the index has, as `git commit` takes it.
                     crate::core::staging::commit_index(&text, amend, &url)
@@ -246,7 +248,10 @@ impl App {
         self.project_mut(id).expect("project").is_committing = true;
         let text = message.clone();
         self.jobs.spawn(
-            move || commit::commit_merge(&text, &targets, &url),
+            move || {
+                let _turn = super::staging_actions::index_turn();
+                commit::commit_merge(&text, &targets, &url)
+            },
             move |app: &mut App, result| {
                 let Some(p) = app.project_mut(id) else { return };
                 p.is_committing = false;

@@ -493,7 +493,13 @@ impl Project {
     }
 
     /// Ticks or unticks whole files: lines picked in them before are forgotten.
-    pub fn set_included(&mut self, included: bool, changes: &[FileChange]) {
+    ///
+    /// Returns the files whose tick is git's too, for `App::set_tracked`: ticking an unversioned file adds it to git, so
+    /// it moves up among the changes; unticking a new file takes it out of git again. The tick shows at once and holds
+    /// until the lists are read again; it is let go of there, once the file's state says the same.
+    #[must_use = "the files to add to git, or to take out of it"]
+    pub fn set_included(&mut self, included: bool, changes: &[FileChange]) -> Vec<FileChange> {
+        let mut tracking = Vec::new();
         for change in changes {
             let standard = change.kind != ChangeKind::Untracked;
             if included == standard {
@@ -502,7 +508,12 @@ impl Project {
                 self.commit_overrides.insert(change.path.clone(), included);
             }
             self.excluded_lines.remove(&change.path);
+            let wanted = if included { ChangeKind::Untracked } else { ChangeKind::Added };
+            if change.kind == wanted {
+                tracking.push(change.clone());
+            }
         }
+        tracking
     }
 
     /// What the Log lists: a comparison's one side (#37), every branch, the branches picked (#73), or HEAD.
@@ -653,9 +664,13 @@ impl Project {
                             }
                         }
                         // Ticks of files that are no longer changed mean nothing, and must not come back if the file
-                        // changes again.
+                        // changes again. A tick that is what the file's state says anyway (a file just added to git)
+                        // is let go of, so it does not hold the file ticked once its state changes again (an addition
+                        // taken back with Ctrl+Z).
                         let paths: HashSet<&str> = fresh.changes.iter().map(|c| c.path.as_str()).collect();
-                        p.commit_overrides.retain(|k, _| paths.contains(k.as_str()));
+                        let standard: HashMap<&str, bool> =
+                            fresh.changes.iter().map(|c| (c.path.as_str(), c.kind != ChangeKind::Untracked)).collect();
+                        p.commit_overrides.retain(|k, v| standard.get(k.as_str()).is_some_and(|s| s != v));
                         p.excluded_lines.retain(|k, _| paths.contains(k.as_str()));
                         if fresh != p.status {
                             // Unwatched, a different status is the only sign that files came or went, or that HEAD

@@ -125,6 +125,8 @@ final class Project: Identifiable {
     @ObservationIgnored var onInclusionChanged: (() -> Void)?
     /// A tick in the staging-area mode (#35): stage the files (true) or take them out of the index.
     @ObservationIgnored var onStage: ((Bool, [FileChange]) -> Void)?
+    /// A tick on a new file outside that mode: add the untracked files to git (true), or take the new ones out again.
+    @ObservationIgnored var onTrack: ((Bool, [FileChange]) -> Void)?
     var commitMessage = ""
     var isCommitting = false
     /// The last commit made here in this session, while it can still be undone.
@@ -307,13 +309,19 @@ final class Project: Identifiable {
             return
         }
         var overrides = commitOverrides, excluded = excludedLines
+        var tracking: [FileChange] = []
         for change in changes {
             let standard = change.kind != .untracked
             overrides[change.path] = included == standard ? nil : included
             excluded[change.path] = nil
+            if included ? change.kind == .untracked : change.kind == .added { tracking.append(change) }
         }
         if overrides != commitOverrides { commitOverrides = overrides }
         if excluded != excludedLines { excludedLines = excluded }
+        // Ticking an unversioned file adds it to git, so it moves up among the changes; unticking a new file takes it
+        // out of git again, back among the unversioned files. The tick shows at once and holds until the lists are
+        // read again; it is let go of there, once the file's state says the same.
+        if !tracking.isEmpty { onTrack?(included, tracking) }
     }
 
     /// The two sides of a branch or commit comparison, for its commit counts (#37): the newer one (the current branch,
@@ -461,10 +469,12 @@ final class Project: Identifiable {
                     self.status = fresh
                 }
                 // Ticks of files that are no longer changed mean nothing, and must not come back if the file changes again.
+                // A tick that is what the file's state says anyway (a file just added to git) is let go of, so it does not
+                // hold the file ticked once its state changes again (an addition taken back with ⌘Z).
                 let paths = Set(fresh.changes.map(\.path))
-                if self.commitOverrides.keys.contains(where: { !paths.contains($0) }) {
-                    self.commitOverrides = self.commitOverrides.filter { paths.contains($0.key) }
-                }
+                let standard = Dictionary(fresh.changes.map { ($0.path, $0.kind != .untracked) }, uniquingKeysWith: { a, _ in a })
+                let kept = self.commitOverrides.filter { path, ticked in standard[path].map { $0 != ticked } ?? false }
+                if kept != self.commitOverrides { self.commitOverrides = kept }
                 if self.excludedLines.keys.contains(where: { !paths.contains($0) }) {
                     self.excludedLines = self.excludedLines.filter { paths.contains($0.key) }
                 }

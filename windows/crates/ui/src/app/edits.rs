@@ -856,9 +856,16 @@ impl App {
             return;
         }
         let name = file_name(&path).to_string();
+        // A new `.gitignore` is added to git with the removals (as a tick on a new file does), so that the line leaving
+        // the files out goes in with them. Not in the staging-area mode, where what to stage is the user's: the removals
+        // are staged there, `.gitignore` is not.
+        let adding_gitignore = self.project(id).is_some_and(|p| !p.staging());
         self.is_applying_edit = true;
         self.jobs.spawn(
-            move || crate::core::untrack::untrack(&path, is_directory, &root),
+            move || {
+                let _turn = super::staging_actions::index_turn();
+                crate::core::untrack::untrack(&path, is_directory, adding_gitignore, &root)
+            },
             move |app: &mut App, result: Result<Option<crate::core::untrack::Untracked>, Failure>| {
                 app.is_applying_edit = false;
                 match result {
@@ -870,12 +877,6 @@ impl App {
                             lf!("Stopped tracking {name} ({files} files)", "已停止跟踪 {name}（{files} 个文件）")
                         };
                         if let Some(p) = app.project_mut(id) {
-                            // The removals are ticked as every change is; a new `.gitignore` is ticked too, so that the
-                            // line leaving the files out goes in with them. Not in the staging-area mode, where a tick
-                            // stages (and would be what Undo takes back): `.gitignore` is the user's to stage there.
-                            if done.gitignore_is_new && !p.staging() {
-                                p.set_included(true, &[FileChange::new(".gitignore", None, ChangeKind::Untracked)]);
-                            }
                             p.invalidate_files();
                             p.refresh();
                         }

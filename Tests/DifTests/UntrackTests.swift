@@ -120,6 +120,18 @@ final class UntrackTests: XCTestCase {
         XCTAssertEqual(listed(back), ["modified .wish/config.json", "untracked .wish/new.txt"])
     }
 
+    /// Outside the staging-area mode a new `.gitignore` is added to git with the removals, and Undo takes it out again.
+    func testANewGitignoreIsAddedWithTheRemovalsWhenAsked() async throws {
+        let result = try await WorkingTree.untrack(".wish", isDirectory: true, addingGitignore: true, in: root)
+        let done = try XCTUnwrap(result)
+        defer { done.record.discard() }
+        let now = try await changes()
+        XCTAssertEqual(listed(now), ["added .gitignore", "deleted .wish/config.json", "deleted .wish/rules/a.md"])
+        _ = await WorkingTree.undo(done.record)
+        let back = try await changes()
+        XCTAssertEqual(listed(back), ["modified .wish/config.json", "untracked .wish/new.txt"])
+    }
+
     func testOneFileAndWhatGitDoesNotTrack() async throws {
         try write(".gitignore", "*.log\n")
         try git("add", ".gitignore")
