@@ -1337,7 +1337,7 @@ impl Viewer {
                     Some(Some(h)) => h,
                     Some(None) => return,
                 };
-                diff::add_inline_highlights(&mut hunks, doc.left.lines(), doc.right.lines());
+                diff::add_inline_highlights(&mut hunks, doc.left.lines(), doc.right.lines(), ignore_whitespace);
                 viewer.canvas.replace_hunks(hunks);
                 if let Some(doc) = viewer.canvas.document_mut() {
                     doc.note = diff::note(doc.hunks(), base.as_deref(), Some(&data), ignore_whitespace);

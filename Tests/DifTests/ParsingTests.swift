@@ -145,6 +145,27 @@ final class InlineDiffTests: XCTestCase {
         XCTAssertEqual(result.new, [[]])
     }
 
+    /// A space put in before a bracket is the line's only change, and it shows (#86).
+    func testASpacePutInWithinALineIsHighlighted() throws {
+        let result = try XCTUnwrap(InlineDiff.compute(old: ["    \"@/*\": [\"./src/*\"],", "    \"#/*\": [\"./types/*\"]"],
+                                                      new: ["    \"@/*\": [\"./src/*\" ],", "    \"#/*\": [\"./types/*\"]123"]))
+        XCTAssertEqual(result.old, [[], []])
+        XCTAssertEqual(result.new, [[21..<22], [24..<27]])
+    }
+
+    func testMoreSpacesAndTrailingSpacesAreHighlighted() throws {
+        let wider = try XCTUnwrap(InlineDiff.compute(old: ["let a = 1"], new: ["let a  = 1"]))
+        XCTAssertEqual(wider.old, [[5..<6]])
+        XCTAssertEqual(wider.new, [[5..<7]])
+        let trailing = try XCTUnwrap(InlineDiff.compute(old: ["let a = 1"], new: ["let a = 1  "]))
+        XCTAssertEqual(trailing.new, [[9..<11]])
+    }
+
+    func testIgnoringWhitespaceLeavesSpacesUnmarked() throws {
+        let result = try XCTUnwrap(InlineDiff.compute(old: ["call(a)"], new: ["call(a )"], ignoreWhitespace: true))
+        XCTAssertEqual(result.new, [[]])
+    }
+
     func testWhollyNewLineKeepsOnlyItsBand() throws {
         let result = try XCTUnwrap(InlineDiff.compute(old: ["alpha beta"], new: ["alpha beta", "    gamma delta"]))
         XCTAssertEqual(result.new[0], [])

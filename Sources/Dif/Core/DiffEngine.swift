@@ -429,8 +429,10 @@ enum InlineDiff {
     /// Words are compared only between a line and its counterpart, the line on the other side that is the same line
     /// edited. The whole block's alignment finds the candidates; each pair is then aligned on its own, so a match that
     /// strayed to another line does not show up as a change, and kept only when the two lines are similar enough.
-    /// A line with no counterpart keeps its whole-line colouring alone.
-    static func compute(old: ArraySlice<String>, new: ArraySlice<String>) -> (old: [[Range<Int>]], new: [[Range<Int>]])? {
+    /// A line with no counterpart keeps its whole-line colouring alone. Whitespace put in or taken out within a line
+    /// is marked too (#86), unless whitespace is being ignored.
+    static func compute(old: ArraySlice<String>, new: ArraySlice<String>,
+                        ignoreWhitespace: Bool = false) -> (old: [[Range<Int>]], new: [[Range<Int>]])? {
         guard let a = tokenize(old), let b = tokenize(new), !a.isEmpty, !b.isEmpty else { return nil }
         guard let (blockA, blockB) = Myers.matches(a.map(\.hash), b.map(\.hash), maxEdits: 600) else { return nil }
 
@@ -470,12 +472,17 @@ enum InlineDiff {
             }
             for (i, t) in tokens.enumerated() {
                 if t.start < 0 { close(); continue } // line break
-                // Whitespace never starts or ends a range (re-indented code would otherwise light up
-                // as solid blocks), but a space between two changed words is bridged so they merge.
-                if t.isSpace { continue }
                 let line = Int(t.line)
                 let tokenEnd = Int(t.start + t.length)
-                extents[line] = (extents[line]?.lowerBound ?? Int(t.start))..<tokenEnd
+                if t.isSpace {
+                    // Whitespace put in or taken out after a line's first word is a change of its own (#86): a
+                    // space added before a bracket shows. Indentation never starts a range (re-indented code would
+                    // otherwise light up as solid blocks), and a space both sides keep is bridged, so the changed
+                    // words on either side of it merge.
+                    guard !matched[i], !ignoreWhitespace, extents[line] != nil else { continue }
+                } else {
+                    extents[line] = (extents[line]?.lowerBound ?? Int(t.start))..<tokenEnd
+                }
                 if !matched[i] {
                     let end = Int(t.start + t.length)
                     if let o = open, o.line == line {
@@ -491,8 +498,11 @@ enum InlineDiff {
             close()
             // A line that differs in its entirety gains nothing from a second, darker highlight
             // on top of its band; keeping those lines plain makes the partial edits stand out.
-            for line in 0..<lineCount where result[line].count == 1 && result[line][0] == extents[line] {
-                result[line] = []
+            for line in 0..<lineCount where result[line].count == 1 {
+                if let extent = extents[line], result[line][0].lowerBound <= extent.lowerBound,
+                   result[line][0].upperBound >= extent.upperBound {
+                    result[line] = []
+                }
             }
             return result
         }
@@ -775,7 +785,7 @@ enum DiffLoader {
         } else {
             return finish(.message(L("Could not compute diff", "无法计算差异"), detail: request.path))
         }
-        addInlineHighlights(&hunks, left: left.lines, right: right.lines)
+        addInlineHighlights(&hunks, left: left.lines, right: right.lines, ignoreWhitespace: request.ignoreWhitespace)
 
         let doc = DiffDocument(left: left, right: right, hunks: hunks, language: language)
         doc.editing = editing
@@ -784,13 +794,14 @@ enum DiffLoader {
     }
 
     /// Word-level highlights for the changed lines of each modified hunk (left alone above 200 lines a side).
-    static func addInlineHighlights(_ hunks: inout [Hunk], left: [String], right: [String]) {
+    static func addInlineHighlights(_ hunks: inout [Hunk], left: [String], right: [String], ignoreWhitespace: Bool) {
         for index in hunks.indices where hunks[index].kind == .modified {
             let h = hunks[index]
             guard h.leftCount <= 200, h.rightCount <= 200,
                   h.leftStart + h.leftCount <= left.count, h.rightStart + h.rightCount <= right.count,
                   let inline = InlineDiff.compute(old: left[h.leftStart..<(h.leftStart + h.leftCount)],
-                                                  new: right[h.rightStart..<(h.rightStart + h.rightCount)]) else { continue }
+                                                  new: right[h.rightStart..<(h.rightStart + h.rightCount)],
+                                                  ignoreWhitespace: ignoreWhitespace) else { continue }
             hunks[index].leftInline = inline.old
             hunks[index].rightInline = inline.new
         }

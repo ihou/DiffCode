@@ -694,7 +694,8 @@ const LEAST_SIMILARITY: f64 = 0.4;
 /// edited. The whole block's alignment finds the candidates; each pair is then aligned on its own, so a match that
 /// strayed to another line does not show up as a change, and kept only when the two lines are similar enough. A line
 /// with no counterpart keeps its whole-line colouring alone.
-pub fn inline_diff<S: AsRef<str>>(old: &[S], new: &[S]) -> Option<(InlineRanges, InlineRanges)> {
+/// Whitespace put in or taken out within a line is marked too (#86), unless whitespace is being ignored.
+pub fn inline_diff<S: AsRef<str>>(old: &[S], new: &[S], ignore_whitespace: bool) -> Option<(InlineRanges, InlineRanges)> {
     let a = tokenize(old)?;
     let b = tokenize(new)?;
     if a.is_empty() || b.is_empty() {
@@ -743,7 +744,7 @@ pub fn inline_diff<S: AsRef<str>>(old: &[S], new: &[S]) -> Option<(InlineRanges,
         return None;
     }
 
-    fn ranges(tokens: &[Token], matched: &[bool], line_count: usize) -> InlineRanges {
+    fn ranges(tokens: &[Token], matched: &[bool], line_count: usize, ignore_whitespace: bool) -> InlineRanges {
         let mut result: InlineRanges = vec![Vec::new(); line_count];
         // Extent of each line's visible text, to spot lines that changed from end to end.
         let mut extents: Vec<Option<Range<u32>>> = vec![None; line_count];
@@ -758,15 +759,20 @@ pub fn inline_diff<S: AsRef<str>>(old: &[S], new: &[S]) -> Option<(InlineRanges,
                 close(&mut open, &mut result); // line break
                 continue;
             };
-            // Whitespace never starts or ends a range (re-indented code would otherwise light up
-            // as solid blocks), but a space between two changed words is bridged so they merge.
-            if t.is_space {
-                continue;
-            }
             let line = t.line as usize;
             let end = start + t.length;
-            let lower = extents[line].as_ref().map(|r| r.start).unwrap_or(start);
-            extents[line] = Some(lower..end);
+            if t.is_space {
+                // Whitespace put in or taken out after a line's first word is a change of its own (#86): a space
+                // added before a bracket shows. Indentation never starts a range (re-indented code would otherwise
+                // light up as solid blocks), and a space both sides keep is bridged, so the changed words on either
+                // side of it merge.
+                if matched[i] || ignore_whitespace || extents[line].is_none() {
+                    continue;
+                }
+            } else {
+                let lower = extents[line].as_ref().map(|r| r.start).unwrap_or(start);
+                extents[line] = Some(lower..end);
+            }
             if !matched[i] {
                 match open {
                     Some((ol, os, _)) if ol == line => open = Some((line, os, end)),
@@ -783,13 +789,17 @@ pub fn inline_diff<S: AsRef<str>>(old: &[S], new: &[S]) -> Option<(InlineRanges,
         // A line that differs in its entirety gains nothing from a second, darker highlight
         // on top of its band; keeping those lines plain makes the partial edits stand out.
         for line in 0..line_count {
-            if result[line].len() == 1 && Some(result[line][0].clone()) == extents[line] {
+            let whole = match (result[line].as_slice(), &extents[line]) {
+                ([r], Some(e)) => r.start <= e.start && r.end >= e.end,
+                _ => false,
+            };
+            if whole {
                 result[line].clear();
             }
         }
         result
     }
-    Some((ranges(&a, &matched_a, old.len()), ranges(&b, &matched_b, new.len())))
+    Some((ranges(&a, &matched_a, old.len(), ignore_whitespace), ranges(&b, &matched_b, new.len(), ignore_whitespace)))
 }
 
 /// Pairs of lines (old, new) that are each other's counterpart: in the block's alignment, the line on the other side
@@ -1159,7 +1169,7 @@ fn build(request: &DiffRequest) -> DiffDocument {
     } else {
         return finish(DiffDocument::message(l("Could not compute diff", "无法计算差异"), request.path.clone()));
     };
-    add_inline_highlights(&mut hunks, left.lines(), right.lines());
+    add_inline_highlights(&mut hunks, left.lines(), right.lines(), request.ignore_whitespace);
 
     let note = note(&hunks, old_data.as_deref(), new_data.as_deref(), request.ignore_whitespace);
     let mut doc = DiffDocument::new(left, right, hunks, language);
@@ -1169,7 +1179,7 @@ fn build(request: &DiffRequest) -> DiffDocument {
 }
 
 /// Word-level highlights for the changed lines of each modified hunk (left alone above 200 lines a side).
-pub fn add_inline_highlights(hunks: &mut [Hunk], left: &[String], right: &[String]) {
+pub fn add_inline_highlights(hunks: &mut [Hunk], left: &[String], right: &[String], ignore_whitespace: bool) {
     for h in hunks.iter_mut() {
         if h.kind() != HunkKind::Modified
             || h.left_count > 200
@@ -1179,7 +1189,7 @@ pub fn add_inline_highlights(hunks: &mut [Hunk], left: &[String], right: &[Strin
         {
             continue;
         }
-        if let Some((old, new)) = inline_diff(&left[h.left_start..h.left_end()], &right[h.right_start..h.right_end()]) {
+        if let Some((old, new)) = inline_diff(&left[h.left_start..h.left_end()], &right[h.right_start..h.right_end()], ignore_whitespace) {
             h.left_inline = old;
             h.right_inline = new;
         }
@@ -1415,10 +1425,28 @@ mod tests {
     }
 
     #[test]
+    fn a_space_put_in_within_a_line_is_highlighted() {
+        // #86: a space before a bracket is the line's only change, and it shows; the next line's 123 does too.
+        let old = ["    \"@/*\": [\"./src/*\"],", "    \"#/*\": [\"./types/*\"]"];
+        let new = ["    \"@/*\": [\"./src/*\" ],", "    \"#/*\": [\"./types/*\"]123"];
+        let (a, b) = inline_diff(&old, &new, false).unwrap();
+        assert_eq!(a, vec![vec![], vec![]]);
+        assert_eq!(b, vec![vec![21..22], vec![24..27]]);
+        let (a, b) = inline_diff(&["let a = 1"], &["let a  = 1"], false).unwrap();
+        assert_eq!((a, b), (vec![vec![5..6]], vec![vec![5..7]]));
+        let (_, b) = inline_diff(&["let a = 1"], &["let a = 1  "], false).unwrap();
+        assert_eq!(b, vec![vec![9..11]], "spaces added at the end");
+        let (_, b) = inline_diff(&["foo(bar)"], &["        foo(bar)"], false).unwrap();
+        assert_eq!(b, vec![Vec::<std::ops::Range<u32>>::new()], "indentation is not marked");
+        let (_, b) = inline_diff(&["call(a)"], &["call(a )"], true).unwrap();
+        assert_eq!(b, vec![Vec::<std::ops::Range<u32>>::new()], "nor anything while whitespace is ignored");
+    }
+
+    #[test]
     fn inline_ranges_are_bytes() {
         let old = ["let name = \"旧的\";"];
         let new = ["let title = \"新的\";"];
-        let (a, b) = inline_diff(&old, &new).unwrap();
+        let (a, b) = inline_diff(&old, &new, false).unwrap();
         let pick = |s: &str, r: &Range<u32>| s[r.start as usize..r.end as usize].to_string();
         assert_eq!(a[0].iter().map(|r| pick(old[0], r)).collect::<Vec<_>>(), vec!["name", "旧"]);
         assert_eq!(b[0].iter().map(|r| pick(new[0], r)).collect::<Vec<_>>(), vec!["title", "新"]);
@@ -1426,7 +1454,7 @@ mod tests {
 
     #[test]
     fn whole_line_changes_have_no_inline_ranges() {
-        let (a, _) = inline_diff(&["foo(1)", "same"], &["bar baz", "same"]).unwrap_or_default();
+        let (a, _) = inline_diff(&["foo(1)", "same"], &["bar baz", "same"], false).unwrap_or_default();
         assert!(a.iter().all(|l| l.is_empty()));
     }
 
@@ -1450,17 +1478,17 @@ mod tests {
             "      this.pastResultPreset = [];",
             "      this.pastResultOther = \"\";",
         ];
-        if let Some((a, b)) = inline_diff(&old, &new) {
+        if let Some((a, b)) = inline_diff(&old, &new, false) {
             assert!(a.iter().chain(&b).all(|l| l.is_empty()), "{a:?} {b:?}");
         }
-        assert!(inline_diff(&["this.getInitForm();"], &["this.param = {};"]).is_none());
+        assert!(inline_diff(&["this.getInitForm();"], &["this.param = {};"], false).is_none());
     }
 
     #[test]
     fn an_edited_line_among_new_ones_keeps_its_highlight() {
         let old = ["    this.getInitForm();"];
         let new = ["    console.log(\"onLoad\");", "    this.getInitForm(true);", "    uni.clear();"];
-        let (a, b) = inline_diff(&old, &new).unwrap();
+        let (a, b) = inline_diff(&old, &new, false).unwrap();
         assert_eq!(a, vec![Vec::<Range<u32>>::new()]);
         assert_eq!(b, vec![vec![], vec![21..25], vec![]]);
     }

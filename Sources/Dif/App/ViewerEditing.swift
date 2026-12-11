@@ -347,7 +347,7 @@ extension ViewerModel {
             } else {
                 return
             }
-            DiffLoader.addInlineHighlights(&hunks, left: doc.left.lines, right: doc.right.lines)
+            DiffLoader.addInlineHighlights(&hunks, left: doc.left.lines, right: doc.right.lines, ignoreWhitespace: ignoreWhitespace)
             self.container?.canvas.hunksDidChange { doc.setHunks(hunks) }
             doc.note = DiffLoader.note(hunks: doc.hunks, old: base, new: data, ignoreWhitespace: ignoreWhitespace)
             if self.hunkCount != doc.hunks.count { self.hunkCount = doc.hunks.count }
