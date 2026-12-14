@@ -13,6 +13,7 @@ use super::project::{ProjectId, ProjectTab};
 use super::{App, MenuItem, Popup};
 use crate::core::git::{self, Commit, FileChange, LogAuthor};
 use crate::core::history::{self, GitRef, GraphRow, RefKind, RefLabel};
+use crate::core::remote::PullMode;
 use crate::core::{commit_places, ref_edits};
 use crate::core::lang::l;
 use crate::core::lf;
@@ -382,6 +383,19 @@ pub fn updatable_upstream<'a>(r: &'a GitRef, checked_out: &HashSet<String>) -> O
         return None;
     }
     r.upstream.as_deref()
+}
+
+/// The branches a Pull in the dropdown brings up from their upstreams (#84): those picked in the list that can be
+/// brought up without a checkout, in the order the list holds them.
+pub fn pullable_branches(picked: &[GitRef], checked_out: &HashSet<String>) -> Vec<GitRef> {
+    picked.iter().filter(|r| updatable_upstream(r, checked_out).is_some()).cloned().collect()
+}
+
+/// What a Merge in the dropdown would bring into the current branch (#84): the branch or tag picked in the list, or
+/// none when what is picked is the current branch itself, or nothing is checked out to merge into.
+pub fn merge_target(picked: &[GitRef], current: Option<&str>) -> Option<GitRef> {
+    current?;
+    picked.iter().find(|r| !(r.kind == RefKind::Local && r.is_head)).cloned()
 }
 
 impl App {
@@ -974,6 +988,56 @@ impl App {
     }
 }
 
+// MARK: - The dropdown's own actions (#84)
+
+impl App {
+    /// The branch rows picked in the dropdown's list, in the order the list holds them.
+    fn graph_picked_refs(&self) -> Vec<GitRef> {
+        let g = &self.git_graph;
+        let picked = &g.selected_branch_ids;
+        g.refs.iter().filter(|r| picked.contains(&format!("ref:{}", r.name))).cloned().collect()
+    }
+
+    /// Whether the dropdown's Merge has anything to take into the current branch: a branch or tag picked in the
+    /// list that is not the one checked out.
+    pub fn graph_can_merge(&self) -> bool {
+        let Some(id) = self.git_graph.project else { return false };
+        let current = self.project(id).and_then(|p| p.status.branch.clone());
+        merge_target(&self.graph_picked_refs(), current.as_deref()).is_some()
+    }
+
+    /// The dropdown's Merge: the branch or tag picked in the list comes into the current branch, as "Merge into
+    /// Current" in the right-click menu does. What cannot be merged says so, rather than merging something else.
+    pub fn graph_merge(&mut self) {
+        let Some(id) = self.git_graph.project else { return };
+        let current = self.project(id).and_then(|p| p.status.branch.clone());
+        let Some(target) = merge_target(&self.graph_picked_refs(), current.as_deref()) else {
+            self.show_toast(l("Pick a branch in the list to merge into the current one", "先在列表中选中要合并到当前分支的分支"));
+            return;
+        };
+        self.merge_ref(target, id, false);
+    }
+
+    /// The dropdown's Pull: the branches picked in the list come up from their upstreams, or the current branch is
+    /// pulled when what is picked cannot be brought up that way (a scope row, or the current branch itself).
+    pub fn graph_pull(&mut self) {
+        let Some(id) = self.git_graph.project else { return };
+        let picked = pullable_branches(&self.graph_picked_refs(), &self.git_graph.checked_out);
+        if picked.is_empty() {
+            self.pull_project(id, PullMode::Configured, false);
+        } else {
+            self.update_branches_from_upstream(picked, id);
+        }
+    }
+
+    /// The dropdown's Push (#84): the push goes ahead with the dropdown still open and its progress shown in it; only
+    /// a question (no upstream yet, commits to pull first) or a failure takes over the window.
+    pub fn graph_push(&mut self) {
+        let Some(id) = self.git_graph.project else { return };
+        self.push_project_asking(id, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,6 +1159,40 @@ mod tests {
         assert_eq!(g.expanded_paths.len(), 2);
         assert!(g.collapsed_sections.contains("tags"));
     }
+
+    #[test]
+    fn a_pull_takes_up_the_picked_branches_that_follow_a_remote_one_elsewhere() {
+        // The one checked out here pulls, one following nothing has nothing to bring in, and a branch checked out in
+        // another work tree is git's to refuse (#84).
+        let picked = vec![
+            branch("feature", Some("origin/feature")),
+            branch("solo", None),
+            GitRef { is_head: true, ..branch("main", Some("origin/main")) },
+        ];
+        let names = |refs: Vec<GitRef>| refs.into_iter().map(|r| r.short_name).collect::<Vec<_>>();
+        assert_eq!(names(pullable_branches(&picked, &HashSet::new())), ["feature"]);
+        let elsewhere: HashSet<String> = ["refs/heads/feature".to_string()].into();
+        assert!(pullable_branches(&picked, &elsewhere).is_empty());
+    }
+
+    #[test]
+    fn a_merge_takes_one_picked_branch_that_is_not_the_one_checked_out() {
+        let current = branch("main", Some("origin/main"));
+        let feature = branch("feature", None);
+        let head = GitRef { is_head: true, ..current.clone() };
+        // What Merge would take into the branch checked out.
+        let taken = |picked: &[GitRef], current: Option<&str>| merge_target(picked, current).map(|r| r.short_name);
+        // Nothing is checked out: nothing to merge into.
+        assert_eq!(taken(std::slice::from_ref(&feature), None), None);
+        // The branch checked out is passed over; a branch picked beside it is what comes in.
+        assert_eq!(taken(&[head.clone(), feature.clone()], Some("main")), Some("feature".to_string()));
+        // Only the current branch picked: the button has nothing to merge.
+        assert_eq!(taken(&[head], Some("main")), None);
+        // A tag comes in the way a branch does.
+        let tag = GitRef { name: "refs/tags/v1".into(), short_name: "v1".into(), kind: RefKind::Tag, upstream: None, ..current };
+        assert_eq!(taken(std::slice::from_ref(&tag), Some("main")), Some("v1".to_string()));
+    }
+
 
     #[test]
     fn only_a_branch_no_work_tree_has_checked_out_updates_from_its_upstream() {

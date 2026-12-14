@@ -602,6 +602,27 @@ final class GitGraphModel {
         return ref.upstream
     }
 
+    /// The branch rows picked in the list, in the order the list holds them (#84).
+    var pickedRefs: [GitRef] {
+        let picked = selectedBranchIDs
+        return refs.filter { picked.contains("ref:" + $0.name) }
+    }
+
+    /// The branches among those picked that can come up from their upstreams (#84), as "Update from" brings one up:
+    /// the rest — the branch checked out here, one checked out in another work tree, one following nothing — are a
+    /// pull's business.
+    var pullableBranches: [GitRef] {
+        let out = checkedOut
+        return pickedRefs.filter { Self.updatableUpstream($0, checkedOut: out) != nil }
+    }
+
+    /// The branch or tag Merge takes into the one checked out (#84): the first picked that is not HEAD's own. Nothing
+    /// checked out, or nothing picked, and there is nothing to merge into.
+    func mergeTarget(current: String?) -> GitRef? {
+        guard current != nil else { return nil }
+        return pickedRefs.first { !($0.kind == .local && $0.isHead) }
+    }
+
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

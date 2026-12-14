@@ -109,8 +109,9 @@ pub fn git_graph(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut 
             return;
         }
 
+        let header_h = t.s(34.0);
         let footer_h = t.s(34.0);
-        let body = Rect::new(rect.x, rect.y, rect.w, rect.h - footer_h - 1.0);
+        let body = Rect::new(rect.x, rect.y + header_h + 1.0, rect.w, rect.h - header_h - footer_h - 2.0);
         // The branch list as dragged (widths here are unscaled), the graph beside it, the commit details on the right
         // (#77) as dragged.
         let panel = rect.w / t.scale.max(0.5);
@@ -168,6 +169,11 @@ pub fn git_graph(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut 
         }
         if ended {
             app.settings.save();
+        }
+        ui.hline(rect.x, body.y - 1.0, rect.w, t.hairline);
+        header(app, ui, Rect::new(rect.x, rect.y, rect.w, header_h));
+        if app.popup.is_none() {
+            return;
         }
         ui.hline(rect.x, body.bottom(), rect.w, t.hairline);
         footer(app, ui, Rect::new(rect.x, body.bottom() + 1.0, rect.w, footer_h));
@@ -817,6 +823,66 @@ fn draw_lanes(ui: &mut Ui, row: &GraphRow, inset: f32, rect: Rect) {
     }
 }
 
+// MARK: - Header
+
+/// The dropdown's own actions (#84), along its top: Merge, Pull, Push and Fetch from the left — the same four
+/// whichever branch is picked — and, on the right, what is running, with its Stop.
+fn header(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let t = ui.theme;
+    let cy = rect.center().y;
+    let Some(id) = app.selected.filter(|id| Some(*id) == app.git_graph.project) else { return };
+    let (activity, cancellable, ahead, behind, has_branch) = match app.project(id) {
+        Some(p) => (p.activity.clone(), p.activity_cancel.is_some(), p.status.ahead, p.status.behind, p.status.branch.is_some()),
+        None => (None, false, 0, 0, false),
+    };
+    // Nothing else is taken while one of them runs: the progress and its Stop stand in their place.
+    let busy = activity.is_some();
+
+    // On the right: what is running, and its Stop.
+    let mut right = rect.right() - t.s(8.0);
+    if let Some(activity) = &activity {
+        let stop: (Icon, &str, &str) = (Icon::Dismiss, &l("Stop", "停止"), &l("Stop it", "停止"));
+        if cancellable && trailing_button(ui, Id::new("graph-stop"), &mut right, cy, stop) {
+            app.cancel_activity(id);
+        }
+        let f = t.font(11.5);
+        let w = ui.text_width(activity, f).ceil().min(t.s(220.0));
+        ui.label_with(Rect::new(right - w, rect.y, w + 1.0, rect.h), activity, f, t.text2, Align::Left, Overflow::Ellipsis);
+        right -= w + t.s(6.0);
+        components::spinner(ui, Point::new(right - t.s(6.0), cy), t.s(5.5), t.text3);
+    }
+
+    // From the left: Merge, Pull, Push, Fetch.
+    let mut x = rect.x + t.s(14.0);
+    let merge_tip = l("Merge the branch picked into the current one", "把选中的分支合并到当前分支");
+    let merge: (Icon, &str, &str) = (Icon::Merge, &l("Merge", "合并"), &merge_tip);
+    if leading_button(ui, Id::new("graph-merge"), &mut x, cy, merge, !busy && app.graph_can_merge()) {
+        app.graph_merge();
+        return;
+    }
+    // What Pull takes up depends on the list: the branches picked, or the current one when none are.
+    let picked = !app.git_graph.selected_branch_ids.is_empty();
+    let pull = if !picked && behind > 0 { lf!("Pull {behind}", "拉取 {behind}") } else { l("Pull", "拉取") };
+    let pull_tip = l("Bring the branches picked up from their upstreams, or the current one", "从上游更新选中的分支，没有选中就更新当前分支");
+    let bring_up: (Icon, &str, &str) = (Icon::ArrowDown, &pull, &pull_tip);
+    if leading_button(ui, Id::new("graph-pull"), &mut x, cy, bring_up, !busy) {
+        app.graph_pull();
+        return;
+    }
+    let push = if ahead > 0 { lf!("Push {ahead}", "推送 {ahead}") } else { l("Push", "推送") };
+    let push_tip = l("Push the branch (Ctrl+Shift+K)", "推送当前分支 (Ctrl+Shift+K)");
+    let up: (Icon, &str, &str) = (Icon::ArrowUp, &push, &push_tip);
+    if leading_button(ui, Id::new("graph-push"), &mut x, cy, up, !busy && has_branch) {
+        app.graph_push();
+        return;
+    }
+    let fetch_tip = l("Fetch every remote’s branches", "获取所有远程的分支");
+    let fetch: (Icon, &str, &str) = (Icon::ArrowClockwise, &l("Fetch", "获取"), &fetch_tip);
+    if leading_button(ui, Id::new("graph-fetch"), &mut x, cy, fetch, !busy) {
+        app.fetch();
+    }
+}
+
 // MARK: - Footer
 
 fn footer(app: &mut App, ui: &mut Ui, rect: Rect) {
@@ -836,51 +902,14 @@ fn footer(app: &mut App, ui: &mut Ui, rect: Rect) {
         x = caps.right() + t.s(4.0) + w + t.s(14.0);
     }
 
-    // From the right: Maximize, then Fetch, Pull and Push (or what is running), the summary, the spinner.
+    // From the right: Maximize, then the summary, the spinner.
     let s = t.s(24.0);
     let button = Rect::new(rect.right() - t.s(8.0) - s, cy - s / 2.0, s, s);
     let (icon, tip) = if app.settings.git_graph_maximized { (Icon::ArrowMinimize, l("Restore", "还原")) } else { (Icon::ArrowMaximize, l("Maximize", "最大化")) };
     if icon_button(ui, Id::new("graph-maximize"), button, icon, &tip, true, false).clicked {
         app.toggle_git_graph_maximized();
     }
-    let mut right = button.x - t.s(4.0);
-    ui.vline(right, cy - t.s(8.0), t.s(16.0), t.hairline);
-    right -= t.s(8.0);
-    let current = app.selected.filter(|id| Some(*id) == app.git_graph.project);
-    if let Some(id) = current {
-        let (activity, cancellable, ahead, behind) = match app.project(id) {
-            Some(p) => (p.activity.clone(), p.activity_cancel.is_some(), p.status.ahead, p.status.behind),
-            None => (None, false, 0, 0),
-        };
-        if let Some(activity) = activity {
-            if cancellable && footer_button(ui, Id::new("graph-stop"), &mut right, cy, Icon::Dismiss, &l("Stop", "停止"), &l("Stop it", "停止")) {
-                app.cancel_activity(id);
-            }
-            let f = t.font(11.5);
-            let w = ui.text_width(&activity, f).ceil().min(t.s(220.0));
-            ui.label_with(Rect::new(right - w, rect.y, w + 1.0, rect.h), &activity, f, t.text2, Align::Left, Overflow::Ellipsis);
-            right -= w + t.s(6.0);
-            components::spinner(ui, Point::new(right - t.s(6.0), cy), t.s(5.5), t.text3);
-            right -= t.s(16.0);
-        } else {
-            let push = if ahead > 0 { lf!("Push {ahead}", "推送 {ahead}") } else { l("Push", "推送") };
-            if footer_button(ui, Id::new("graph-push"), &mut right, cy, Icon::ArrowUp, &push, &l("Push the branch (Ctrl+Shift+K)", "推送当前分支 (Ctrl+Shift+K)")) {
-                app.dismiss_popup(false);
-                app.push();
-                return;
-            }
-            let pull = if behind > 0 { lf!("Pull {behind}", "拉取 {behind}") } else { l("Pull", "拉取") };
-            if footer_button(ui, Id::new("graph-pull"), &mut right, cy, Icon::ArrowDown, &pull, &l("Update the branch from its upstream", "从上游更新当前分支")) {
-                app.pull();
-            }
-            if footer_button(ui, Id::new("graph-fetch"), &mut right, cy, Icon::ArrowClockwise, &l("Fetch", "获取"), &l("Fetch every remote’s branches", "获取所有远程的分支")) {
-                app.fetch();
-            }
-        }
-        right -= t.s(4.0);
-        ui.vline(right, cy - t.s(8.0), t.s(16.0), t.hairline);
-        right -= t.s(8.0);
-    }
+    let mut right = button.x - t.s(10.0);
     let g = &app.git_graph;
     let scope = g.scope_title();
     let n = g.rows.len();
@@ -911,25 +940,57 @@ fn footer(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
 }
 
-/// A small text button in the footer, laid out right to left. Returns whether it was clicked.
-fn footer_button(ui: &mut Ui, id: Id, right: &mut f32, cy: f32, icon: Icon, title: &str, tip: &str) -> bool {
+/// A small text button, drawn in `rect`: greyed out and deaf when it is not `enabled`. Returns whether it was
+/// clicked.
+fn text_button(ui: &mut Ui, id: Id, rect: Rect, face: (Icon, &str, &str), enabled: bool) -> bool {
     let t = ui.theme;
+    let (icon, title, tip) = face;
     let f = t.font_w(11.5, Weight::Medium);
-    let tw = ui.text_width(title, f).ceil();
     let is = t.s(10.0);
-    let w = t.s(7.0) + is + t.s(4.0) + tw + t.s(7.0);
-    let r = Rect::new(*right - w, cy - t.s(11.0), w, t.s(22.0));
-    *right -= w + t.s(4.0);
-    let hit = ui.interact(id, r);
-    if hit.hovered {
-        ui.round(r, t.s(5.0), t.hover);
+    let mut hit = ui.interact(id, rect);
+    if enabled && hit.hovered {
+        ui.round(rect, t.s(5.0), t.hover);
     }
-    let color = if hit.hovered { t.text } else { t.text2 };
-    ui.icon(icon, Rect::new(r.x + t.s(7.0), cy - is / 2.0, is, is), color);
-    ui.label_with(Rect::new(r.x + t.s(7.0) + is + t.s(4.0), r.y, tw + 1.0, r.h), title, f, color, Align::Left, Overflow::Clip);
+    let color = if !enabled { t.text3 } else if hit.hovered { t.text } else { t.text2 };
+    let cy = rect.center().y;
+    ui.icon(icon, Rect::new(rect.x + t.s(7.0), cy - is / 2.0, is, is), color);
+    let x = rect.x + t.s(7.0) + is + t.s(4.0);
+    ui.label_with(Rect::new(x, rect.y, (rect.right() - t.s(7.0) - x).max(0.0), rect.h), title, f, color, Align::Left, Overflow::Clip);
+    if enabled && hit.hovered {
+        ui.set_cursor(CursorIcon::Arrow);
+    }
     ui.tooltip(&hit, tip);
+    if !enabled {
+        hit.clicked = false;
+        hit.pressed = false;
+    }
     hit.clicked
 }
+
+/// How wide `text_button` draws the button `face` stands for.
+fn text_button_width(ui: &mut Ui, face: (Icon, &str, &str)) -> f32 {
+    let t = ui.theme;
+    t.s(7.0) + t.s(10.0) + t.s(4.0) + ui.text_width(face.1, t.font_w(11.5, Weight::Medium)).ceil() + t.s(7.0)
+}
+
+/// A text button laid out from the left, moving `x` past it. Returns whether it was clicked.
+fn leading_button(ui: &mut Ui, id: Id, x: &mut f32, cy: f32, face: (Icon, &str, &str), enabled: bool) -> bool {
+    let t = ui.theme;
+    let w = text_button_width(ui, face);
+    let rect = Rect::new(*x, cy - t.s(11.0), w, t.s(22.0));
+    *x += w + t.s(4.0);
+    text_button(ui, id, rect, face, enabled)
+}
+
+/// A text button laid out from the right, moving `right` back past it. Returns whether it was clicked.
+fn trailing_button(ui: &mut Ui, id: Id, right: &mut f32, cy: f32, face: (Icon, &str, &str)) -> bool {
+    let t = ui.theme;
+    let w = text_button_width(ui, face);
+    let rect = Rect::new(*right - w, cy - t.s(11.0), w, t.s(22.0));
+    *right -= w + t.s(4.0);
+    text_button(ui, id, rect, face, true)
+}
+
 
 #[cfg(test)]
 mod tests {

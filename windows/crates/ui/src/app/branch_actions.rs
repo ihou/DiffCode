@@ -491,6 +491,87 @@ impl App {
         );
     }
 
+    /// Update from Upstream for every branch picked in the Git graph (#84): each comes up from its own upstream as it
+    /// would on its own, with HEAD, the index and the work tree left as they are. One branch goes the way of
+    /// `update_branch`, with its own words; several are summed up once they are all done.
+    pub fn update_branches_from_upstream(&mut self, refs: Vec<GitRef>, id: ProjectId) {
+        let mut branches: Vec<(GitRef, String)> = Vec::new();
+        for r in refs {
+            let Some(branch) = r.name.strip_prefix("refs/heads/").map(str::to_string) else { continue };
+            if r.upstream.is_none() {
+                continue;
+            }
+            branches.push((r, branch));
+        }
+        match branches.len() {
+            0 => {
+                self.show_toast(l(
+                    "The branches picked follow no remote branch · there is nothing to update them from",
+                    "选中的分支没有跟踪的远程分支 · 无处更新",
+                ));
+                return;
+            }
+            1 => return self.update_branch(branches.remove(0).0, id),
+            _ => {}
+        }
+        let count = branches.len();
+        let names: Vec<String> = branches.into_iter().map(|(_, branch)| branch).collect();
+        self.run_activity(
+            lf!("Updating {count} branches…", "正在更新 {count} 个分支…"),
+            true,
+            id,
+            move |dir, token| {
+                names
+                    .into_iter()
+                    .map(|branch| {
+                        let result = remote::update_branch(&branch, dir, Some(token));
+                        (branch, result)
+                    })
+                    .collect::<Vec<(String, git::Result<remote::BranchUpdate>)>>()
+            },
+            move |app, results: Vec<(String, git::Result<remote::BranchUpdate>)>| {
+                // Each upstream came in even where its branch could not follow it: the lists show them either way.
+                app.after_branches_changed(id);
+                let mut updated = 0;
+                let mut level = 0;
+                let mut diverged: Vec<String> = Vec::new();
+                let mut failure: Option<(String, git::Error)> = None;
+                for (branch, result) in results {
+                    match result {
+                        Ok(remote::BranchUpdate::Updated(_)) => updated += 1,
+                        Ok(remote::BranchUpdate::UpToDate { .. }) => level += 1,
+                        Ok(remote::BranchUpdate::Diverged { .. }) => diverged.push(branch),
+                        Err(e) if is_cancelled(&e) => {}
+                        Err(e) => {
+                            if failure.is_none() {
+                                failure = Some((branch, e));
+                            }
+                        }
+                    }
+                }
+                if let Some((branch, e)) = failure {
+                    let title = lf!("Could not update {branch}", "无法更新 {branch}");
+                    return app.show_failure(title, &e, App::remote_note(&e.message()));
+                }
+                let mut message = if updated == 0 {
+                    lf!("{count} branches checked · none had anything to bring in", "{count} 个分支 · 都没有可拉取的内容")
+                } else {
+                    lf!("Updated {updated} of {count} branches", "已更新 {count} 个分支中的 {updated} 个")
+                };
+                if !diverged.is_empty() {
+                    let names = diverged.join(", ");
+                    message = lf!(
+                        "{message} · {names} parted from their upstreams: check one out, then pull",
+                        "{message} · {names} 与上游分叉了：检出后再拉取"
+                    );
+                } else if level > 0 {
+                    message = lf!("{message} · {level} already up to date", "{message} · {level} 个已是最新");
+                }
+                app.show_toast(message);
+            },
+        );
+    }
+
     /// A branch and its upstream each have commits the other lacks: a merge or a rebase brings them together, and
     /// those work on the branch that is checked out.
     fn offer_checkout_to_pull(&mut self, r: GitRef, branch: String, upstream: String, ahead: usize, behind: usize, id: ProjectId) {

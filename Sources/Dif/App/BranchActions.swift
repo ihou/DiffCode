@@ -328,6 +328,60 @@ extension AppStore {
         }
     }
 
+    /// Brings every branch picked in the Git graph up to its upstream (#84), each as `updateBranch` brings one, one
+    /// after another, with HEAD, the index and the work tree left as they are. One branch goes the way of
+    /// `updateBranch`, with its own words; several are summed up once they are all done.
+    func updateBranchesFromUpstream(_ refs: [GitRef], in project: Project? = nil) {
+        guard let project = project ?? currentProject else { return }
+        let branches = refs.compactMap { ref -> (GitRef, String)? in
+            guard ref.kind == .local, ref.name.hasPrefix("refs/heads/"), ref.upstream != nil else { return nil }
+            return (ref, String(ref.name.dropFirst("refs/heads/".count)))
+        }
+        guard let first = branches.first else {
+            showToast(L("The branches picked follow no remote branch · there is nothing to update them from",
+                        "选中的分支没有跟踪的远程分支 · 无处更新"))
+            return
+        }
+        if branches.count == 1 { return updateBranch(first.0, in: project) }
+        let count = branches.count
+        runActivity(L("Updating \(count) branches…", "正在更新 \(count) 个分支…"), cancellable: true, in: project) { [weak self] in
+            var updated = 0, level = 0
+            var diverged: [String] = []
+            var failure: (branch: String, error: Error)?
+            for (_, branch) in branches {
+                do {
+                    switch try await Git.updateBranch(branch, in: project.url) {
+                    case .updated: updated += 1
+                    case .upToDate: level += 1
+                    case .diverged: diverged.append(branch)
+                    }
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if failure == nil { failure = (branch, error) }
+                }
+            }
+            guard let self else { return }
+            // The upstreams came in even where the branches could not follow: the lists show it either way.
+            self.afterBranchesChanged(project)
+            if let failure {
+                self.showFailure(L("Could not update \(failure.branch)", "无法更新 \(failure.branch)"), failure.error,
+                                 note: self.remoteNote(failure.error))
+                return
+            }
+            var message = updated == 0
+                ? L("\(count) branches checked · none had anything to bring in", "\(count) 个分支 · 都没有可拉取的内容")
+                : L("Updated \(updated) of \(count) branches", "已更新 \(count) 个分支中的 \(updated) 个")
+            if !diverged.isEmpty {
+                message += L(" · \(diverged.joined(separator: ", ")) parted from their upstreams: check one out, then pull",
+                             " · \(diverged.joined(separator: "、")) 与上游分叉了：检出后再拉取")
+            } else if level > 0 {
+                message += L(" · \(level) already up to date", " · \(level) 个已是最新")
+            }
+            self.showToast(message)
+        }
+    }
+
     /// A branch and its upstream each have commits the other lacks: a merge or a rebase brings them together, and
     /// those work on the branch that is checked out.
     private func offerCheckoutToPull(_ ref: GitRef, branch: String, upstream: String, ahead: Int, behind: Int, in project: Project) {

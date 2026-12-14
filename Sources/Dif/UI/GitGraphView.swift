@@ -51,6 +51,8 @@ struct GitGraphDropdown: View {
         let rest = width - (details.map { CGFloat($0) + 1 } ?? 0)
         let branches = Self.branchesWidth(chosen: store.settings.gitGraphBranchesWidth, panel: rest)
         VStack(spacing: 0) {
+            GraphActions(model: model)
+            Rectangle().fill(Color.difHairline).frame(height: 1)
             HStack(spacing: 0) {
                 BranchList(model: model)
                     .frame(width: branches)
@@ -93,11 +95,7 @@ struct GitGraphDropdown: View {
                     .foregroundStyle(Color.difText3)
                     .lineLimit(1)
                 HStack(spacing: 4) {
-                    if let project = store.currentProject, project.id == model.projectID {
-                        RemoteButtons(project: project)
-                    }
                     let maximized = store.settings.gitGraphMaximized
-                    Rectangle().fill(Color.difHairline).frame(width: 1, height: UI.s(16)).padding(.horizontal, 4)
                     IconButton(symbol: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                                help: maximized ? L("Restore", "还原") : L("Maximize", "最大化"), size: 11) {
                         store.toggleGitGraphMaximized()
@@ -174,32 +172,80 @@ struct GitGraphDropdown: View {
     }
 }
 
-/// Fetch, Pull and Push for the project whose graph is open; while one runs, what it is and a way to stop it.
-private struct RemoteButtons: View {
-    let project: Project
+/// The dropdown's own actions (#84), along its top: Merge, Pull, Push and Fetch from the left — the same four whichever
+/// branch is picked — and, on the right, what is running, with its Stop.
+private struct GraphActions: View {
+    var model: GitGraphModel
     @Environment(AppStore.self) private var store
+
+    /// The project whose graph is open here, while it is the one on screen.
+    private var project: Project? {
+        guard let project = store.currentProject, project.id == model.projectID else { return nil }
+        return project
+    }
 
     var body: some View {
         HStack(spacing: 4) {
-            Rectangle().fill(Color.difHairline).frame(width: 1, height: UI.s(16)).padding(.horizontal, 4)
-            if let activity = project.activity {
+            if let project {
+                let busy = project.activity != nil
+                FooterButton(symbol: "arrow.triangle.merge", title: L("Merge", "合并"),
+                             help: L("Merge the branch picked into the current one", "把选中的分支合并到当前分支"),
+                             enabled: !busy && model.mergeTarget(current: project.status.branch) != nil) {
+                    merge(in: project)
+                }
+                // What Pull takes up depends on the list: the branches picked, or the current one when none are.
+                let picked = !model.pullableBranches.isEmpty
+                let behind = project.status.behind
+                FooterButton(symbol: "arrow.down",
+                             title: picked || behind == 0 ? L("Pull", "拉取") : L("Pull \(behind)", "拉取 \(behind)"),
+                             help: L("Bring the branches picked up from their upstreams, or the current one",
+                                     "从上游更新选中的分支，没有选中就更新当前分支"),
+                             enabled: !busy) {
+                    pull(in: project)
+                }
+                let ahead = project.status.ahead
+                FooterButton(symbol: "arrow.up", title: ahead > 0 ? L("Push \(ahead)", "推送 \(ahead)") : L("Push", "推送"),
+                             help: store.tip(L("Push the branch", "推送当前分支"), "git.push"),
+                             enabled: !busy && project.status.branch != nil) {
+                    // The push goes ahead with the dropdown still open, its progress in this row; only a question it
+                    // has to ask, or a failure, takes over the window (#84).
+                    store.push(in: project, asking: false)
+                }
+                FooterButton(symbol: "arrow.triangle.2.circlepath", title: L("Fetch", "获取"),
+                             help: L("Fetch every remote’s branches", "获取所有远程的分支"), enabled: !busy) {
+                    store.fetch(in: project)
+                }
+            }
+            Spacer()
+            if let project, let activity = project.activity {
                 ProgressView().controlSize(.small).scaleEffect(0.6)
                 Text(activity).font(.ui(size: 11.5)).foregroundStyle(Color.difText2).lineLimit(1)
                 if project.activityCancellable {
-                    FooterButton(symbol: "xmark", title: L("Stop", "停止"), help: L("Stop it", "停止")) { store.cancelActivity(in: project) }
-                }
-            } else {
-                FooterButton(symbol: "arrow.triangle.2.circlepath", title: L("Fetch", "获取"),
-                             help: L("Fetch every remote’s branches", "获取所有远程的分支")) { store.fetch(in: project) }
-                FooterButton(symbol: "arrow.down", title: project.status.behind > 0 ? L("Pull \(project.status.behind)", "拉取 \(project.status.behind)") : L("Pull", "拉取"),
-                             help: L("Update the branch from its upstream", "从上游更新当前分支")) { store.pull(in: project) }
-                FooterButton(symbol: "arrow.up", title: project.status.ahead > 0 ? L("Push \(project.status.ahead)", "推送 \(project.status.ahead)") : L("Push", "推送"),
-                             help: store.tip(L("Push the branch", "推送当前分支"), "git.push")) {
-                    store.dismissPopup(restoreFocus: false)
-                    store.push(in: project)
+                    FooterButton(symbol: "xmark", title: L("Stop", "停止"), help: L("Stop it", "停止")) {
+                        store.cancelActivity(in: project)
+                    }
                 }
             }
         }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: UI.s(34))
+    }
+
+    /// The branch or tag picked in the list comes into the current branch, as "Merge into Current" in its menu does.
+    private func merge(in project: Project) {
+        guard let target = model.mergeTarget(current: project.status.branch) else {
+            store.showToast(L("Pick a branch in the list to merge into the current one", "先在列表中选中要合并到当前分支的分支"))
+            return
+        }
+        store.merge(target, in: project)
+    }
+
+    /// The branches picked come up from their upstreams, or the current branch is pulled when what is picked cannot be
+    /// brought up that way (a scope row, or the current branch itself).
+    private func pull(in project: Project) {
+        let picked = model.pullableBranches
+        if picked.isEmpty { store.pull(in: project) } else { store.updateBranchesFromUpstream(picked, in: project) }
     }
 }
 
@@ -207,6 +253,7 @@ private struct FooterButton: View {
     var symbol: String
     var title: String
     var help: String
+    var enabled = true
     var action: () -> Void
     @State private var hovering = false
 
@@ -216,14 +263,16 @@ private struct FooterButton: View {
                 Image(systemName: symbol).font(.ui(size: 10, weight: .semibold))
                 Text(title).font(.ui(size: 11.5, weight: .medium))
             }
-            .foregroundStyle(hovering ? Color.difText : Color.difText2)
+            .foregroundStyle(enabled ? (hovering ? Color.difText : Color.difText2) : Color.difText3)
             .padding(.horizontal, 7)
             .frame(height: UI.s(22))
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hovering ? Color.difHover : Color.clear))
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(hovering && enabled ? Color.difHover : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .disabled(!enabled)
+        .onHover { hovering = enabled && $0 }
         .help(help)
     }
 }
