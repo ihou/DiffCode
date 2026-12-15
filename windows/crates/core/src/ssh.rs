@@ -566,16 +566,27 @@ fn ask(target: &Target, command: &str) -> Option<String> {
 pub const MAX_SESSIONS: usize = 3;
 
 /// Sent first on every connection: git's settings, a folder of its own for the outputs (gone with the connection),
-/// the PATH an interactive login shell has there (where git hooks find node and the like; given up after a few
-/// seconds), and the helpers the commands use.
+/// the PATH a login shell has there (where git hooks find node and the like; given up after a few seconds), and the
+/// helpers the commands use.
+///
+/// The PATH probe asks the login shell with `--noprofile --norc`, so reading the PATH does not run the interactive
+/// startup files (`~/.bashrc` and the like). A shell that does not know those options leaves the probe empty and is
+/// asked again the old way. On a Windows Git Bash whose `~/.bashrc` starts programs (an editor's completion, say)
+/// every new connection otherwise starts them again: `ng completion script` was leaving node processes holding about
+/// 100 MB each while the probe ran.
 pub const PRELUDE: &str = r#"unset CDPATH
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat
 __dc_d=$(mktemp -d "${TMPDIR:-/tmp}/diffcode.XXXXXX" 2>/dev/null || mktemp -d) || exit 97
 trap 'rm -rf "$__dc_d"' EXIT
 trap 'exit 1' HUP INT TERM PIPE
-( "${SHELL:-/bin/sh}" -ilc 'printenv PATH' </dev/null >"$__dc_d/p" 2>/dev/null & __dc_k=$!; ( sleep 6; kill $__dc_k ) >/dev/null 2>&1 & wait $__dc_k ) >/dev/null 2>&1
+( "${SHELL:-/bin/sh}" --noprofile --norc -ilc 'printenv PATH' </dev/null >"$__dc_d/p" 2>/dev/null & __dc_k=$!; ( sleep 6; kill $__dc_k ) >/dev/null 2>&1 & wait $__dc_k ) >/dev/null 2>&1
 __dc_p=$(tail -n 1 "$__dc_d/p" 2>/dev/null)
-case $__dc_p in */*) PATH=$__dc_p; export PATH;; esac
+case $__dc_p in
+  */*) PATH=$__dc_p; export PATH;;
+  *) ( "${SHELL:-/bin/sh}" -ilc 'printenv PATH' </dev/null >"$__dc_d/p" 2>/dev/null & __dc_k=$!; ( sleep 6; kill $__dc_k ) >/dev/null 2>&1 & wait $__dc_k ) >/dev/null 2>&1
+     __dc_p=$(tail -n 1 "$__dc_d/p" 2>/dev/null)
+     case $__dc_p in */*) PATH=$__dc_p; export PATH;; esac;;
+esac
 if [ "$(printf eA== | base64 -d 2>/dev/null)" = x ]; then __dc_b='base64 -d'; else __dc_b='base64 -D'; fi
 if stat -c %Y / >/dev/null 2>&1; then __dc_m='stat -c %Y'; else __dc_m='stat -f %m'; fi
 __dc_end() { __dc_s=$?; printf '\n@@DC %s %s %s\n' "$__dc_s" "$(wc -c <"$__dc_d/o" | tr -d ' ')" "$(wc -c <"$__dc_d/e" | tr -d ' ')"; cat "$__dc_d/o" "$__dc_d/e"; }
@@ -1314,6 +1325,16 @@ pub(crate) mod tests {
         assert!(sent.contains("( cd -- '/srv/app' || exit 4\n)"), "{sent}");
         // Not braces, which would end the shell itself.
         assert!(!sent.contains("{ "), "{sent}");
+    }
+
+    /// The PATH a connection starts with is read without the interactive startup files: a Git Bash whose `~/.bashrc`
+    /// starts a program (such as Angular's completion) would start it for every connection. A shell that does not know
+    /// `--noprofile --norc` is asked again the old way, so its PATH is still found.
+    #[test]
+    fn the_login_path_is_read_without_interactive_startup_files() {
+        assert!(PRELUDE.contains("\"${SHELL:-/bin/sh}\" --noprofile --norc -ilc 'printenv PATH'"), "{PRELUDE}");
+        // The fallback in the `*)` arm is the plain interactive login shell.
+        assert!(PRELUDE.contains("*) ( \"${SHELL:-/bin/sh}\" -ilc 'printenv PATH'"), "{PRELUDE}");
     }
 
     #[test]
