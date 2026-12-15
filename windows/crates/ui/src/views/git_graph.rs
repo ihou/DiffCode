@@ -13,7 +13,7 @@ use crate::core::git::LogAuthor;
 use crate::core::history::{GitRef, GraphRow, RefKind, RefLabel, Span};
 use crate::core::lang::l;
 use crate::core::lf;
-use crate::core::util::{date_time_text, relative_text};
+use crate::core::util::{branch_exact_text, branch_relative_text, date_time_text, relative_text};
 use crate::geom::{Color, Point, Rect};
 use crate::icons::Icon;
 use crate::input::{Event, Key};
@@ -35,7 +35,7 @@ fn search_id() -> Id {
 
 /// The branch list's width (unscaled): the least it is dragged to, and what it has until it is.
 pub const LEAST_BRANCHES: f32 = 140.0;
-pub const USUAL_BRANCHES: f32 = 230.0;
+pub const USUAL_BRANCHES: f32 = 270.0;
 /// What the commit graph keeps beside the branch list, at the least (unscaled).
 const LEAST_GRAPH: f32 = 520.0;
 /// The commit details' width (unscaled, #77): the least they are dragged to, and what they have until they are.
@@ -212,7 +212,8 @@ fn branch_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
     // Local branches no remote has yet (#82).
     let never: Vec<bool> = rows.iter().map(|r| app.is_never_pushed(r)).collect();
     let favorites: Vec<bool> = rows.iter().map(|r| match &r.kind { BranchRowKind::Ref(reference) => app.git_graph.is_favorite(reference), _ => false }).collect();
-    let result = components::list(ui, mem, view, |ui, i, r, _, _| branch_row(ui, &rows[i], r, never[i], favorites[i]));
+    let show_date = rect.w >= t.s(210.0);
+    let result = components::list(ui, mem, view, |ui, i, r, _, _| branch_row(ui, &rows[i], r, never[i], favorites[i], show_date));
     app.git_graph.branch_scroll = vs.list(Id::new("graph-branches-memory")).scroll;
     branch_tip(ui, vs, area, &rows, &never, &favorites);
 
@@ -255,7 +256,7 @@ fn branch_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
     }
 }
 
-fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool, favorite: bool) {
+fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool, favorite: bool, show_date: bool) {
     let t = ui.theme;
     let r = rect.inset_xy(t.s(12.0), 0.0);
     let indent = t.s(row.depth as f32 * 16.0);
@@ -294,6 +295,15 @@ fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool, favo
             let (icon, color) = ref_icon(ui, gr);
             ui.icon(icon, Rect::new(x0 + t.s(2.0), cy - s / 2.0, s, s), color);
             let mut right = r.right();
+            if show_date {
+                let relative = branch_relative_text(gr.date);
+                if !relative.is_empty() {
+                    let df = t.font(10.5);
+                    let dw = ui.text_width(&relative, df).ceil();
+                    ui.label_with(Rect::new(right - dw, r.y, dw + 1.0, r.h), &relative, df, t.text3, Align::Left, Overflow::Clip);
+                    right -= dw + t.s(6.0);
+                }
+            }
             if favorite {
                 let size = t.s(11.0);
                 ui.icon(Icon::Star, Rect::new(right - size, cy - size / 2.0, size, size), t.text2);
@@ -319,7 +329,12 @@ fn branch_row(ui: &mut Ui, row: &BranchRow, rect: Rect, never_pushed: bool, favo
             }
             let x = x0 + t.s(22.0);
             let font = t.font_w(12.5, if gr.is_head { Weight::Semibold } else { Weight::Regular });
-            ui.label_with(Rect::new(x, r.y, (right - x - t.s(4.0)).max(0.0), r.h), gr.short_name.rsplit('/').next().unwrap_or(&gr.short_name), font, t.text, Align::Left, Overflow::EllipsisMiddle);
+            let label = if row.full_name {
+                gr.name.strip_prefix("refs/heads/").unwrap_or(&gr.short_name)
+            } else {
+                gr.short_name.rsplit('/').next().unwrap_or(&gr.short_name)
+            };
+            ui.label_with(Rect::new(x, r.y, (right - x - t.s(4.0)).max(0.0), r.h), label, font, t.text, Align::Left, Overflow::EllipsisMiddle);
         }
     }
 }
@@ -340,7 +355,17 @@ fn ref_icon(ui: &Ui, r: &GitRef) -> (Icon, Color) {
 fn branch_tip(ui: &mut Ui, vs: &mut ViewState, area: Rect, rows: &[BranchRow], never: &[bool], favorites: &[bool]) {
     let Some((i, rect)) = hovered_row(ui, vs, area, Id::new("graph-branches-memory"), rows.len(), ui.theme.s(26.0)) else { return };
     let BranchRowKind::Ref(r) = &rows[i].kind else { return };
-    let mut lines = vec![r.short_name.clone(), if favorites[i] { l("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消") } else { l("Space or right-click to add to favorites", "按空格或右键添加到收藏") }];
+    let mut lines = vec![r.short_name.clone()];
+    let exact = branch_exact_text(r.date);
+    if !exact.is_empty() {
+        let relative = branch_relative_text(r.date);
+        lines.push(if relative.is_empty() {
+            lf!("Updated {exact}", "更新于 {exact}")
+        } else {
+            lf!("Updated {exact} ({relative})", "更新于 {exact}（{relative}）")
+        });
+    }
+    lines.push(if favorites[i] { l("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消") } else { l("Space or right-click to add to favorites", "按空格或右键添加到收藏") });
     if let Some(up) = &r.upstream {
         lines.push(if r.upstream_gone { lf!("Upstream {up} is gone", "上游 {up} 已不存在") } else { lf!("Tracking {up}", "跟踪 {up}") });
     }

@@ -666,6 +666,31 @@ pub fn refs(dir: &Path) -> git::Result<Vec<GitRef>> {
     Ok(parse_refs(&data))
 }
 
+/// Local branch names checked out most recently, newest first, from HEAD's reflog.
+pub fn recent_branches(dir: &Path) -> Vec<String> {
+    let Ok(data) = git::run(dir, ["reflog", "show", "HEAD", "-n", "200", "--format=%gs"]) else {
+        return Vec::new();
+    };
+    parse_recent_checkouts(&data)
+}
+
+/// Parses `checkout: moving from <from> to <to>` lines into deduplicated branch names, newest first.
+pub fn parse_recent_checkouts(data: &[u8]) -> Vec<String> {
+    const PREFIX: &str = "checkout: moving from ";
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for raw in String::from_utf8_lossy(data).lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix(PREFIX) else { continue };
+        let Some((_, to)) = rest.rsplit_once(" to ") else { continue };
+        let target = to.trim().strip_prefix("refs/heads/").unwrap_or(to.trim());
+        if !target.is_empty() && seen.insert(target.to_string()) {
+            names.push(target.to_string());
+        }
+    }
+    names
+}
+
 pub fn parse_refs(data: &[u8]) -> Vec<GitRef> {
     let mut refs = Vec::new();
     for record in data.split(|&b| b == 0x1e).filter(|r| !r.is_empty()) {
@@ -1055,5 +1080,11 @@ refs/tags/v1\x1fv1\x1ftagobj\x1fpeeled\x1f\x1f\x1f \x1f50\x1f\x1e";
         let test = git::LogAuthor { name: "Test Author".into(), email: String::new(), commits: 0 };
         assert!(found("", Some(&ada)) && found("cent", Some(&ada)));
         assert!(!found("", Some(&test)));
+    }
+
+    #[test]
+    fn parse_recent_checkouts_deduplicates_and_ignores_non_checkouts() {
+        let log = b"commit: add recent branches\ncheckout: moving from develop to main\ncheckout: moving from feature/team/alpha to develop\ncheckout: moving from master to refs/heads/feature/team/alpha\ncheckout: moving from dev to main\nmerge feature/x: Fast-forward\ncheckout: moving from main to 1a2b3c4d\n";
+        assert_eq!(parse_recent_checkouts(log), vec!["main", "develop", "feature/team/alpha", "1a2b3c4d"]);
     }
 }

@@ -111,4 +111,90 @@ final class BranchPathTests: XCTestCase {
         XCTAssertEqual(model.expandedPaths, ["remote:origin"])
         XCTAssertEqual(model.collapsedSections, ["tags"])
     }
+
+    func testParseRecentCheckoutsDeduplicatesAndIgnoresNonCheckouts() {
+        let log = """
+        commit: add recent branches
+        checkout: moving from develop to main
+        checkout: moving from feature/team/alpha to develop
+        checkout: moving from master to refs/heads/feature/team/alpha
+        checkout: moving from dev to main
+        merge feature/x: Fast-forward
+        checkout: moving from main to 1a2b3c4d
+        """
+        let parsed = Git.parseRecentCheckouts(Data(log.utf8))
+        XCTAssertEqual(parsed, ["main", "develop", "feature/team/alpha", "1a2b3c4d"])
+    }
+
+    @MainActor
+    func testRecentBranchesSectionFiltersExistingCapsAtFiveAndSupportsPullTarget() {
+        let model = GitGraphModel()
+        var tracked = ref("develop")
+        tracked.upstream = "origin/develop"
+        model.refs = [
+            ref("main", head: true),
+            tracked,
+            ref("feature/team/alpha"),
+            ref("feature/team/beta"),
+            ref("release/v1"),
+            ref("release/v2"),
+            ref("origin/main", kind: .remote),
+        ]
+        model.recentCheckouts = [
+            "main",
+            "deleted-branch",
+            "1a2b3c4d",
+            "develop",
+            "feature/team/alpha",
+            "feature/team/beta",
+            "release/v1",
+            "release/v2",
+        ]
+        let rows = model.branchRows
+        XCTAssertEqual(rows[0].id, "scope:all")
+        XCTAssertEqual(rows[1].id, "section:recent")
+        let recentRows = rows.filter { $0.id.hasPrefix("recent:ref:") }
+        XCTAssertEqual(recentRows.map(\.id), [
+            "recent:ref:refs/heads/main",
+            "recent:ref:refs/heads/develop",
+            "recent:ref:refs/heads/feature/team/alpha",
+            "recent:ref:refs/heads/feature/team/beta",
+            "recent:ref:refs/heads/release/v1",
+        ])
+        XCTAssertTrue(recentRows.allSatisfy(\.fullName))
+
+        // Selecting a branch in Recent still resolves pullTarget.
+        model.pick(recentRows[1])
+        XCTAssertEqual(model.pullTarget?.name, "refs/heads/develop")
+
+        // Collapsing Recent hides its rows, and filtering re-expands matching ones.
+        model.pick(rows[1])
+        XCTAssertFalse(model.branchRows.contains { $0.id.hasPrefix("recent:ref:") })
+        model.branchFilter = "beta"
+        XCTAssertEqual(model.branchRows.filter { $0.id.hasPrefix("recent:ref:") }.map(\.id), ["recent:ref:refs/heads/feature/team/beta"])
+        model.branchFilter = ""
+        XCTAssertFalse(model.branchRows.contains { $0.id.hasPrefix("recent:ref:") })
+    }
+
+    @MainActor
+    func testBranchDateFormatSupportsEnglishAndChinese() {
+        let tz = TimeZone(secondsFromGMT: 8 * 3600)!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tz
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 10, minute: 30))!
+        let target = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 17, minute: 30))!
+        let threeDaysAgo = now.addingTimeInterval(-3 * 86400)
+        let justNow = now.addingTimeInterval(-20)
+
+        XCTAssertEqual(BranchDateFormat.exact(target, chinese: false, timeZone: tz), "Dec 1, 2026 17:30")
+        XCTAssertEqual(BranchDateFormat.exact(target, chinese: true, timeZone: tz), "2026年12月1日 17:30")
+        XCTAssertEqual(BranchDateFormat.relative(justNow, now: now, chinese: false), "just now")
+        XCTAssertEqual(BranchDateFormat.relative(justNow, now: now, chinese: true), "刚刚")
+        XCTAssertEqual(BranchDateFormat.relative(target, now: now, chinese: false), "last week")
+        XCTAssertEqual(BranchDateFormat.relative(target, now: now, chinese: true), "上周")
+        XCTAssertEqual(BranchDateFormat.relative(threeDaysAgo, now: now, chinese: false), "3 days ago")
+        XCTAssertEqual(BranchDateFormat.relative(threeDaysAgo, now: now, chinese: true), "3天前")
+        XCTAssertEqual(BranchDateFormat.relative(Date(timeIntervalSince1970: 0), now: now, chinese: false), "")
+        XCTAssertEqual(BranchDateFormat.exact(Date(timeIntervalSince1970: 0), chinese: true, timeZone: tz), "")
+    }
 }

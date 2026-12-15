@@ -43,6 +43,7 @@ pub struct BranchRow {
     pub id: String,
     pub kind: BranchRowKind,
     pub depth: usize,
+    pub full_name: bool,
 }
 
 /// Disambiguated short names may include "heads/" or "tags/"; those are not user path segments.
@@ -66,6 +67,8 @@ pub const PAGE_SIZE: usize = 400;
 pub const MAX_COMMITS: usize = 1200;
 /// How many of the scope's newest commits the search looks through, whole messages and all (#78).
 pub const SEARCH_LIMIT: usize = 20_000;
+/// How many recently checked-out local branches the Recent section lists.
+pub const MAX_RECENT_BRANCHES: usize = 5;
 
 /// What the pane on the right shows of the selected commit (#77): its whole message and the files it changed.
 pub struct GraphDetails {
@@ -80,6 +83,8 @@ pub struct GitGraph {
     pub project: Option<ProjectId>,
     pub scope: GraphScope,
     pub refs: Vec<GitRef>,
+    /// Local branch names checked out most recently (newest first), from HEAD's reflog.
+    pub recent_checkouts: Vec<String>,
     /// The branches checked out in the repository's work trees ("refs/heads/x"), read with `refs`.
     pub checked_out: HashSet<String>,
     /// The repository's remotes and where each is ("origin" → its URL), read with `refs`, for the branches' menus.
@@ -153,6 +158,7 @@ impl Default for GitGraph {
             project: None,
             scope: GraphScope::All,
             refs: Vec::new(),
+            recent_checkouts: Vec::new(),
             checked_out: HashSet::new(),
             remote_urls: HashMap::new(),
             unpushed: HashSet::new(),
@@ -259,16 +265,36 @@ impl GitGraph {
             let first = children[0];
             let parts: Vec<_> = ref_path(first).split('/').collect();
             if parts.len() == depth + 1 {
-                rows.push(BranchRow { id: format!("ref:{}", first.name), kind: BranchRowKind::Ref(first.clone()), depth: row_depth });
+                rows.push(BranchRow { id: format!("ref:{}", first.name), kind: BranchRowKind::Ref(first.clone()), depth: row_depth, full_name: false });
             } else {
                 let key = format!("{section}:{path}");
                 let expanded = filtering || self.expanded_paths.contains(&key);
                 rows.push(BranchRow { id: format!("group:{key}"), kind: BranchRowKind::Group {
                     key, title: parts[depth].into(), count: children.len(), expanded,
-                }, depth: row_depth });
+                }, depth: row_depth, full_name: false });
                 if expanded { self.path_rows(children, section, depth + 1, filtering, rows); }
             }
         }
+    }
+
+    fn recent_local_refs(&self) -> Vec<&GitRef> {
+        if self.recent_checkouts.is_empty() {
+            return Vec::new();
+        }
+        let mut locals: HashMap<&str, &GitRef> = HashMap::new();
+        for r in self.refs.iter().filter(|r| r.kind == RefKind::Local) {
+            locals.entry(ref_path(r)).or_insert(r);
+        }
+        let mut result = Vec::with_capacity(MAX_RECENT_BRANCHES);
+        for name in &self.recent_checkouts {
+            if let Some(r) = locals.get(name.as_str()) {
+                result.push(*r);
+                if result.len() == MAX_RECENT_BRANCHES {
+                    break;
+                }
+            }
+        }
+        result
     }
 
     pub fn branch_rows(&self) -> Vec<BranchRow> {
@@ -278,14 +304,40 @@ impl GitGraph {
         let mut rows = vec![BranchRow {
             id: "scope:all".into(),
             depth: 0,
+            full_name: false,
             kind: BranchRowKind::Scope { scope: GraphScope::All, title: l("All branches", "全部分支"), icon: Icon::BranchFork },
         }];
         if !self.refs.is_empty() && !self.refs.iter().any(|r| r.kind == RefKind::Local && r.is_head) {
             rows.push(BranchRow {
                 id: "scope:head".into(),
                 depth: 0,
+                full_name: false,
                 kind: BranchRowKind::Scope { scope: GraphScope::Head, title: l("HEAD (detached)", "HEAD（游离）"), icon: Icon::Circle },
             });
+        }
+        let recent: Vec<&GitRef> = self
+            .recent_local_refs()
+            .into_iter()
+            .filter(|r| needle.is_empty() || r.short_name.to_lowercase().contains(&needle) || ref_path(r).to_lowercase().contains(&needle))
+            .collect();
+        if !recent.is_empty() {
+            let expanded = !needle.is_empty() || !self.collapsed_sections.contains("recent");
+            rows.push(BranchRow {
+                id: "section:recent".into(),
+                depth: 0,
+                full_name: false,
+                kind: BranchRowKind::Section { key: "recent", title: l("Recent", "最近分支"), count: recent.len(), expanded },
+            });
+            if expanded {
+                for r in recent {
+                    rows.push(BranchRow {
+                        id: format!("recent:ref:{}", r.name),
+                        depth: 0,
+                        full_name: true,
+                        kind: BranchRowKind::Ref(r.clone()),
+                    });
+                }
+            }
         }
         let sections = [("local", l("Local", "本地分支"), RefKind::Local), ("remote", l("Remote", "远程分支"), RefKind::Remote), ("tags", l("Tags", "标签"), RefKind::Tag)];
         for (key, title, kind) in sections {
@@ -295,7 +347,7 @@ impl GitGraph {
             }
             // While filtering, every section with a match is open.
             let expanded = !needle.is_empty() || !self.collapsed_sections.contains(key);
-            rows.push(BranchRow { id: format!("section:{key}"), depth: 0, kind: BranchRowKind::Section { key, title, count: list.len(), expanded } });
+            rows.push(BranchRow { id: format!("section:{key}"), depth: 0, full_name: false, kind: BranchRowKind::Section { key, title, count: list.len(), expanded } });
             if expanded {
                 self.path_rows(&list, key, 0, !needle.is_empty(), &mut rows);
             }
@@ -384,6 +436,10 @@ pub fn updatable_upstream<'a>(r: &'a GitRef, checked_out: &HashSet<String>) -> O
     r.upstream.as_deref()
 }
 
+fn row_ref_name(row_id: &str) -> Option<&str> {
+    row_id.strip_prefix("ref:").or_else(|| row_id.strip_prefix("recent:ref:"))
+}
+
 impl App {
     /// The branch the graph's Pull brings up to date (#84): the local branch picked in its list when it is not the one
     /// checked out and can follow its upstream without a checkout; None pulls the current branch.
@@ -392,7 +448,7 @@ impl App {
         if g.selected_branch_ids.len() > 1 {
             return None;
         }
-        let name = g.selected_branch_id.as_deref()?.strip_prefix("ref:")?;
+        let name = row_ref_name(g.selected_branch_id.as_deref()?)?;
         let r = g.refs.iter().find(|r| r.name == name)?;
         updatable_upstream(r, &g.checked_out)?;
         Some(r.clone())
@@ -445,9 +501,10 @@ impl App {
             move || {
                 let remote_urls = ref_edits::remote_urls(&root);
                 let unpushed = commit_places::unpushed_commits(&root, &remote_urls);
-                (history::refs(&root).unwrap_or_default(), git::checked_out_branches(&root), remote_urls, unpushed)
+                let recent = history::recent_branches(&root);
+                (history::refs(&root).unwrap_or_default(), git::checked_out_branches(&root), remote_urls, unpushed, recent)
             },
-            move |app: &mut App, (refs, checked_out, remote_urls, unpushed): (Vec<GitRef>, HashSet<String>, HashMap<String, String>, HashSet<String>)| {
+            move |app: &mut App, (refs, checked_out, remote_urls, unpushed, recent): (Vec<GitRef>, HashSet<String>, HashMap<String, String>, HashSet<String>, Vec<String>)| {
                 if app.git_graph.refs_generation != generation {
                     return;
                 }
@@ -458,6 +515,9 @@ impl App {
                 if refs != app.git_graph.refs {
                     app.git_graph.refs = refs;
                     app.git_graph.reveal_head_path();
+                }
+                if recent != app.git_graph.recent_checkouts {
+                    app.git_graph.recent_checkouts = recent;
                 }
             },
         );
@@ -700,11 +760,12 @@ impl App {
 
     /// Several branch rows Ctrl+clicked (#73): the graph shows their branches together, in the order of the list.
     pub fn pick_branch_rows(&mut self, picked: HashSet<String>, rows: &[BranchRow]) {
+        let mut seen = HashSet::new();
         let names: Vec<String> = rows
             .iter()
             .filter(|row| picked.contains(&row.id))
             .filter_map(|row| match &row.kind {
-                BranchRowKind::Ref(r) => Some(r.name.clone()),
+                BranchRowKind::Ref(r) if seen.insert(r.name.clone()) => Some(r.name.clone()),
                 _ => None,
             })
             .collect();
@@ -1132,5 +1193,50 @@ mod tests {
         // Remote branches and tags are not updated this way.
         let remote = GitRef { name: "refs/remotes/origin/feature".into(), short_name: "origin/feature".into(), kind: RefKind::Remote, upstream: None, ..feature };
         assert_eq!(updatable_upstream(&remote, &none), None);
+    }
+
+    #[test]
+    fn recent_branches_section_filters_existing_caps_at_five_and_resolves_row_ref_name() {
+        let mut g = GitGraph {
+            refs: vec![
+                GitRef { is_head: true, ..branch("main", None) },
+                branch("develop", Some("origin/develop")),
+                branch("feature/team/alpha", None),
+                branch("feature/team/beta", None),
+                branch("release/v1", None),
+                branch("release/v2", None),
+            ],
+            recent_checkouts: ["main", "deleted", "1a2b3c4d", "develop", "feature/team/alpha", "feature/team/beta", "release/v1", "release/v2"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            ..GitGraph::default()
+        };
+        let rows = g.branch_rows();
+        assert_eq!(rows[0].id, "scope:all");
+        assert_eq!(rows[1].id, "section:recent");
+        let recent: Vec<&BranchRow> = rows.iter().filter(|r| r.id.starts_with("recent:ref:")).collect();
+        assert_eq!(
+            recent.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "recent:ref:refs/heads/main",
+                "recent:ref:refs/heads/develop",
+                "recent:ref:refs/heads/feature/team/alpha",
+                "recent:ref:refs/heads/feature/team/beta",
+                "recent:ref:refs/heads/release/v1",
+            ]
+        );
+        assert!(recent.iter().all(|r| r.full_name));
+        assert_eq!(row_ref_name(&recent[1].id), Some("refs/heads/develop"));
+
+        g.collapsed_sections.insert("recent");
+        assert!(!g.branch_rows().iter().any(|r| r.id.starts_with("recent:ref:")));
+        g.branch_filter.text = "beta".into();
+        assert_eq!(
+            g.branch_rows().iter().filter(|r| r.id.starts_with("recent:ref:")).map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["recent:ref:refs/heads/feature/team/beta"]
+        );
+        g.branch_filter.text.clear();
+        assert!(!g.branch_rows().iter().any(|r| r.id.starts_with("recent:ref:")));
     }
 }

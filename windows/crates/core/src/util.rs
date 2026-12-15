@@ -201,6 +201,82 @@ pub fn relative_text(secs: i64) -> String {
     }
 }
 
+/// Branch list relative timestamp in English or Simplified Chinese ("last week" / "上周", "3 days ago" / "3天前").
+pub fn branch_relative_text(secs: i64) -> String {
+    branch_relative_text_at(secs, now_secs(), crate::lang::is_chinese())
+}
+
+pub fn branch_relative_text_at(secs: i64, now: i64, chinese: bool) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let d = (now - secs).max(0);
+    if d < 60 {
+        return if chinese { "刚刚" } else { "just now" }.into();
+    }
+    if d < 3600 {
+        let n = d / 60;
+        return if chinese { format!("{n}分钟前") } else if n == 1 { "1 minute ago".into() } else { format!("{n} minutes ago") };
+    }
+    if d < 86_400 {
+        let n = d / 3600;
+        return if chinese { format!("{n}小时前") } else if n == 1 { "1 hour ago".into() } else { format!("{n} hours ago") };
+    }
+    let days = d / 86_400;
+    if days == 1 {
+        return if chinese { "昨天" } else { "yesterday" }.into();
+    }
+    if days < 7 {
+        return if chinese { format!("{days}天前") } else { format!("{days} days ago") };
+    }
+    if days < 30 {
+        let weeks = days / 7;
+        return if weeks == 1 {
+            if chinese { "上周" } else { "last week" }.into()
+        } else if chinese {
+            format!("{weeks}周前")
+        } else {
+            format!("{weeks} weeks ago")
+        };
+    }
+    if days < 365 {
+        let months = (days / 30).max(1);
+        return if months == 1 {
+            if chinese { "上个月" } else { "last month" }.into()
+        } else if chinese {
+            format!("{months}个月前")
+        } else {
+            format!("{months} months ago")
+        };
+    }
+    let years = (days / 365).max(1);
+    if years == 1 {
+        if chinese { "去年" } else { "last year" }.into()
+    } else if chinese {
+        format!("{years}年前")
+    } else {
+        format!("{years} years ago")
+    }
+}
+
+/// Branch tooltip exact timestamp in English ("Dec 1, 2026 17:30") or Simplified Chinese ("2026年12月1日 17:30").
+pub fn branch_exact_text(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    branch_exact_text_for(local_time(secs), crate::lang::is_chinese())
+}
+
+pub fn branch_exact_text_for(t: LocalTime, chinese: bool) -> String {
+    if chinese {
+        format!("{}年{}月{}日 {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
+    } else {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let month = MONTHS.get(t.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+        format!("{month} {}, {} {:02}:{:02}", t.day, t.year, t.hour, t.minute)
+    }
+}
+
 /// Seconds since 1970, now.
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -273,5 +349,26 @@ mod tests {
         assert_eq!(byte_size_string(512), "512 bytes");
         assert_eq!(byte_size_string(4_163_009), "4.2 MB");
         assert_eq!(byte_size_string(12_000), "12 KB");
+    }
+
+    #[test]
+    fn branch_dates_support_english_and_chinese() {
+        let now = 1_797_301_800;
+        assert_eq!(branch_relative_text_at(0, now, false), "");
+        assert_eq!(branch_relative_text_at(now - 20, now, false), "just now");
+        assert_eq!(branch_relative_text_at(now - 20, now, true), "刚刚");
+        assert_eq!(branch_relative_text_at(now - 3 * 86_400, now, false), "3 days ago");
+        assert_eq!(branch_relative_text_at(now - 3 * 86_400, now, true), "3天前");
+        assert_eq!(branch_relative_text_at(now - 13 * 86_400, now, false), "last week");
+        assert_eq!(branch_relative_text_at(now - 13 * 86_400, now, true), "上周");
+        assert_eq!(branch_relative_text_at(now - 40 * 86_400, now, false), "last month");
+        assert_eq!(branch_relative_text_at(now - 40 * 86_400, now, true), "上个月");
+        assert_eq!(branch_relative_text_at(now - 800 * 86_400, now, false), "2 years ago");
+        assert_eq!(branch_relative_text_at(now - 800 * 86_400, now, true), "2年前");
+
+        let t = LocalTime { year: 2026, month: 12, day: 1, hour: 17, minute: 30 };
+        assert_eq!(branch_exact_text_for(t, false), "Dec 1, 2026 17:30");
+        assert_eq!(branch_exact_text_for(t, true), "2026年12月1日 17:30");
+        assert_eq!(branch_exact_text(0), "");
     }
 }

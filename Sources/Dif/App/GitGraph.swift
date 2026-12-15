@@ -28,6 +28,7 @@ final class GitGraphModel {
         var id: String
         var kind: Kind
         var depth: Int = 0
+        var fullName: Bool = false
 
         var isSelectable: Bool {
             if case .section = kind { return false }
@@ -40,6 +41,8 @@ final class GitGraphModel {
     /// The most commits the dropdown loads. Each row shown stays in memory while it is open (about 25 KB, so
     /// thousands of rows cost tens of megabytes); the Log, with its search, is the place for older history.
     static let maxCommits = 1200
+    /// How many recently checked-out local branches the Recent section lists.
+    static let maxRecentBranches = 5
 
     @ObservationIgnored weak var store: AppStore?
 
@@ -50,6 +53,8 @@ final class GitGraphModel {
     var refs: [GitRef] = [] {
         didSet { revealHeadPath() }
     }
+    /// Local branch names checked out most recently (newest first), from HEAD's reflog.
+    var recentCheckouts: [String] = []
     /// The branches checked out in the repository's work trees ("refs/heads/x"), read with `refs`.
     @ObservationIgnored var checkedOut: Set<String> = []
     /// The repository's remotes and where each is ("origin" → its URL), read with `refs`, for the branches' menus.
@@ -144,6 +149,7 @@ final class GitGraphModel {
             expandedPaths = ["remote:origin"]
             revealedHead = nil
             refs = []
+            recentCheckouts = []
             rows = []
             commits = []
             unpushed = []
@@ -208,8 +214,9 @@ final class GitGraphModel {
 
     /// Several branch rows ⌘-clicked (#73): the graph shows their branches together, in the order of the list.
     func pick(rows picked: Set<String>, in rows: [BranchRow]) {
+        var seen = Set<String>()
         let names = rows.filter { picked.contains($0.id) }.compactMap { row -> String? in
-            if case .ref(let ref) = row.kind { return ref.name }
+            if case .ref(let ref) = row.kind, seen.insert(ref.name).inserted { return ref.name }
             return nil
         }
         selectedBranchIDs = picked
@@ -249,11 +256,13 @@ final class GitGraphModel {
             async let refs = (try? await Git.refs(in: root)) ?? []
             async let checkedOut = Git.checkedOutBranches(in: root)
             async let remotes = Git.remoteURLs(in: root)
-            let (loaded, busy, urls) = await (refs, checkedOut, remotes)
+            async let recent = Git.recentBranches(in: root)
+            let (loaded, busy, urls, recentNames) = await (refs, checkedOut, remotes, recent)
             guard let self, !Task.isCancelled else { return }
             self.checkedOut = busy
             self.remoteURLs = urls
             if loaded != self.refs { self.refs = loaded }
+            if recentNames != self.recentCheckouts { self.recentCheckouts = recentNames }
             let github = Git.isOnGitHub(urls)
             if github != self.onGitHub { self.onGitHub = github }
             let unpushed = await Git.unpushedCommits(in: root, remotes: urls)
@@ -598,10 +607,15 @@ final class GitGraphModel {
     /// The branch the graph's Pull brings up to date (#84): the local branch picked in its list when it is not the one
     /// checked out and can follow its upstream without a checkout; nil pulls the current branch.
     var pullTarget: GitRef? {
-        guard selectedBranchIDs.count <= 1, let id = selectedBranchID, id.hasPrefix("ref:") else { return nil }
-        let name = String(id.dropFirst(4))
+        guard selectedBranchIDs.count <= 1, let id = selectedBranchID, let name = Self.refName(for: id) else { return nil }
         guard let ref = refs.first(where: { $0.name == name }), Self.updatableUpstream(ref, checkedOut: checkedOut) != nil else { return nil }
         return ref
+    }
+
+    private static func refName(for rowID: String) -> String? {
+        if rowID.hasPrefix("ref:") { return String(rowID.dropFirst(4)) }
+        if rowID.hasPrefix("recent:ref:") { return String(rowID.dropFirst(11)) }
+        return nil
     }
 
     /// The upstream a local branch can be brought up to without a checkout (`git fetch <remote> x:x`): one it follows
@@ -702,6 +716,20 @@ final class GitGraphModel {
         return rows
     }
 
+    /// Local branches checked out most recently that still exist, capped at `maxRecentBranches`.
+    private var recentLocalRefs: [GitRef] {
+        guard !recentCheckouts.isEmpty else { return [] }
+        let locals = Dictionary(refs.filter { $0.kind == .local }.map { (pathName($0), $0) }, uniquingKeysWith: { first, _ in first })
+        var result: [GitRef] = []
+        result.reserveCapacity(Self.maxRecentBranches)
+        for name in recentCheckouts {
+            guard let ref = locals[name] else { continue }
+            result.append(ref)
+            if result.count == Self.maxRecentBranches { break }
+        }
+        return result
+    }
+
     var branchRows: [BranchRow] {
         let needle = branchFilter.trimmingCharacters(in: .whitespaces).lowercased()
         let matching = needle.isEmpty ? refs : refs.filter { $0.shortName.lowercased().contains(needle) }
@@ -710,6 +738,16 @@ final class GitGraphModel {
         ]
         if !refs.isEmpty, !refs.contains(where: { $0.kind == .local && $0.isHead }) {
             rows.append(BranchRow(id: "scope:head", kind: .scope(.head, title: L("HEAD (detached)", "HEAD（游离）"), symbol: "smallcircle.filled.circle")))
+        }
+        let recent = needle.isEmpty ? recentLocalRefs : recentLocalRefs.filter {
+            $0.shortName.lowercased().contains(needle) || pathName($0).lowercased().contains(needle)
+        }
+        if !recent.isEmpty {
+            let expanded = !needle.isEmpty || !collapsedSections.contains("recent")
+            rows.append(BranchRow(id: "section:recent", kind: .section(key: "recent", title: L("Recent", "最近分支"), count: recent.count, expanded: expanded)))
+            if expanded {
+                rows += recent.map { BranchRow(id: "recent:ref:" + $0.name, kind: .ref($0), depth: 0, fullName: true) }
+            }
         }
         let sections: [(String, String, GitRef.Kind)] = [
             ("local", L("Local", "本地分支"), .local),
@@ -809,5 +847,47 @@ extension AppStore {
             self.commitSelectionChanged(project)
         }
         focusList()
+    }
+}
+
+/// Formats branch commit timestamps in English or Simplified Chinese to match the app language.
+@MainActor
+enum BranchDateFormat {
+    private static let enRelative = makeRelative(locale: Locale(identifier: "en_US"))
+    private static let zhRelative = makeRelative(locale: Locale(identifier: "zh_Hans"))
+    private static let enExact = makeExact(chinese: false, timeZone: .current)
+    private static let zhExact = makeExact(chinese: true, timeZone: .current)
+
+    static func relative(_ date: Date, now: Date = Date(), chinese: Bool = Localization.isChinese) -> String {
+        guard date.timeIntervalSince1970 > 0 else { return "" }
+        if abs(now.timeIntervalSince(date)) < 60 {
+            return chinese ? "刚刚" : "just now"
+        }
+        return (chinese ? zhRelative : enRelative).localizedString(for: date, relativeTo: now)
+    }
+
+    static func exact(_ date: Date, chinese: Bool = Localization.isChinese, timeZone: TimeZone = .current) -> String {
+        guard date.timeIntervalSince1970 > 0 else { return "" }
+        if timeZone == .current {
+            return (chinese ? zhExact : enExact).string(from: date)
+        }
+        return makeExact(chinese: chinese, timeZone: timeZone).string(from: date)
+    }
+
+    private static func makeRelative(locale: Locale) -> RelativeDateTimeFormatter {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.dateTimeStyle = .named
+        formatter.unitsStyle = .full
+        return formatter
+    }
+
+    private static func makeExact(chinese: Bool, timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: chinese ? "zh_Hans" : "en_US")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = chinese ? "yyyy年M月d日 HH:mm" : "MMM d, yyyy HH:mm"
+        return formatter
     }
 }

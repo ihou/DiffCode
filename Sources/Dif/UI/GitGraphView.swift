@@ -54,7 +54,7 @@ struct GitGraphDropdown: View {
             toolbar(model)
             Rectangle().fill(Color.difHairline).frame(height: 1)
             HStack(spacing: 0) {
-                BranchList(model: model)
+                BranchList(model: model, width: CGFloat(branches))
                     .frame(width: branches)
                 // Dragged, the list shows more of long branch names. The width is kept; a double-click puts back the
                 // usual one.
@@ -125,7 +125,7 @@ struct GitGraphDropdown: View {
 
     /// The branch list's width: the least it is dragged to, and what it has until it is.
     static var leastBranches: Double { Double(UI.s(140)) }
-    static var usualBranches: Double { Double(UI.s(230)) }
+    static var usualBranches: Double { Double(UI.s(270)) }
 
     /// The most the branch list may take of a dropdown `panel` wide: what leaves the commit graph its room.
     static func mostBranches(panel: CGFloat) -> Double {
@@ -253,9 +253,11 @@ private struct FooterButton: View {
 
 private struct BranchList: View {
     @Bindable var model: GitGraphModel
+    var width: CGFloat
 
     var body: some View {
         let rows = model.branchRows
+        let showDate = width >= UI.s(210)
         VStack(spacing: 0) {
             FilterField(text: $model.branchFilter, placeholder: L("Filter branches", "筛选分支"))
             KeyboardList(rows: rows, selection: Binding(get: { model.selectedBranchID }, set: { id in
@@ -282,7 +284,7 @@ private struct BranchList: View {
                          onDoubleClick: { row in if case .ref(let ref) = row.kind { model.checkout(ref) } },
                          canSelect: { $0.isSelectable },
                          menu: { row in model.branchMenu(for: row) }) { row, _, _ in
-                BranchRowView(row: row, neverPushed: model.isNeverPushed(row), favorite: model.isFavorite(row))
+                BranchRowView(row: row, neverPushed: model.isNeverPushed(row), favorite: model.isFavorite(row), showDate: showDate)
             }
         }
     }
@@ -293,6 +295,7 @@ private struct BranchRowView: View {
     /// A local branch with no upstream whose commits no remote has (#82).
     var neverPushed = false
     var favorite = false
+    var showDate = true
 
     var body: some View {
         HStack(spacing: 6) {
@@ -332,7 +335,7 @@ private struct BranchRowView: View {
                     .font(.ui(size: 10.5, weight: ref.isHead ? .bold : .regular))
                     .foregroundStyle(ref.isHead ? Color.difAdded : Color.difText3)
                     .frame(width: UI.s(16))
-                Text(ref.shortName.split(separator: "/").last.map(String.init) ?? ref.shortName)
+                Text(displayName(ref))
                     .font(.ui(size: 12.5, weight: ref.isHead ? .semibold : .regular))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
@@ -342,18 +345,35 @@ private struct BranchRowView: View {
                     Image(systemName: "star.fill").font(.ui(size: 10.5)).foregroundStyle(Color.difText2)
                         .help(L("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消"))
                 }
-                if ref.ahead > 0 { Text("↑\(ref.ahead)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2) }
-                if ref.behind > 0 { Text("↓\(ref.behind)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2) }
+                if ref.ahead > 0 { Text("↑\(ref.ahead)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2).fixedSize() }
+                if ref.behind > 0 { Text("↓\(ref.behind)").font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.difText2).fixedSize() }
                 if ref.upstreamGone {
                     Image(systemName: "cloud.slash").font(.ui(size: 10)).foregroundStyle(Color.difText3)
                 }
                 if neverPushed { UnpushedMark() }
+                if showDate {
+                    let relative = BranchDateFormat.relative(ref.date)
+                    if !relative.isEmpty {
+                        Text(relative)
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
             }
         }
         .foregroundStyle(Color.difText3)
         .padding(.leading, UI.s(Double(row.depth) * 16))
         .padding(.horizontal, 12)
         .help(help)
+    }
+
+    private func displayName(_ ref: GitRef) -> String {
+        if row.fullName {
+            return ref.name.hasPrefix("refs/heads/") ? String(ref.name.dropFirst("refs/heads/".count)) : ref.shortName
+        }
+        return ref.shortName.split(separator: "/").last.map(String.init) ?? ref.shortName
     }
 
     private func symbol(_ ref: GitRef) -> String {
@@ -367,7 +387,15 @@ private struct BranchRowView: View {
 
     private var help: String {
         guard case .ref(let ref) = row.kind else { return "" }
-        var lines = [ref.shortName, favorite ? L("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消") : L("Space or right-click to add to favorites", "按空格或右键添加到收藏")]
+        var lines = [ref.shortName]
+        let exact = BranchDateFormat.exact(ref.date)
+        if !exact.isEmpty {
+            let relative = BranchDateFormat.relative(ref.date)
+            lines.append(relative.isEmpty ? L("Updated \(exact)", "更新于 \(exact)")
+                                          : L("Updated \(exact) (\(relative))", "更新于 \(exact)（\(relative)）"))
+        }
+        lines.append(favorite ? L("Favorite · Space or right-click to remove", "已收藏 · 按空格或右键取消")
+                              : L("Space or right-click to add to favorites", "按空格或右键添加到收藏"))
         if let upstream = ref.upstream {
             lines.append(ref.upstreamGone ? L("Upstream \(upstream) is gone", "上游 \(upstream) 已不存在") : L("Tracking \(upstream)", "跟踪 \(upstream)"))
         }

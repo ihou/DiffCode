@@ -242,6 +242,32 @@ extension Git {
         return parseRefs(data)
     }
 
+    /// Local branch names checked out most recently, newest first, from HEAD's reflog.
+    static func recentBranches(in dir: URL, reflogLimit: Int = 200) async -> [String] {
+        guard let data = try? await run(["reflog", "show", "HEAD", "-n", "\(reflogLimit)", "--format=%gs"], in: dir) else {
+            return []
+        }
+        return parseRecentCheckouts(data)
+    }
+
+    /// Parses `checkout: moving from <from> to <to>` lines into deduplicated branch names, newest first.
+    static func parseRecentCheckouts(_ data: Data) -> [String] {
+        let prefix = "checkout: moving from "
+        var seen = Set<String>()
+        var names: [String] = []
+        for raw in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix(prefix), let range = line.range(of: " to ", options: .backwards) else { continue }
+            var target = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if target.hasPrefix("refs/heads/") {
+                target = String(target.dropFirst("refs/heads/".count))
+            }
+            guard !target.isEmpty, seen.insert(target).inserted else { continue }
+            names.append(target)
+        }
+        return names
+    }
+
     static func parseRefs(_ data: Data) -> [GitRef] {
         var refs: [GitRef] = []
         for record in data.split(separator: 0x1e, omittingEmptySubsequences: true) {
