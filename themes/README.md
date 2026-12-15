@@ -2,17 +2,19 @@
 
 English · [简体中文](README.zh-CN.md)
 
-DiffCode takes every color it draws from a theme. Three are built in — DiffCode's own (`default.json`), Solarized (`solarized.json`) and Dracula (`dracula.json`, with Dracula's light variant Alucard on the light side) — and you can add your own. **Settings ▸ Color scheme** lists them all; **Appearance** picks the light or dark side.
+DiffCode takes every color it draws from a theme. Three are built in — DiffCode's own (`default.json`), Solarized (`solarized.json`) and Dracula (`dracula.json`, with Dracula's light variant Alucard on the light side) — and you can add your own.
+
+In **Settings ▸ Themes**, pick a preview card for each mode. For example, use Solarized in Light Mode and Dracula in Dark Mode. The **Active** label marks the palette currently in use. Set **Settings ▸ General ▸ Appearance** to **System** to switch automatically. Both choices survive appearance changes and restarts.
 
 The same theme file works on Mac, Windows and Linux.
 
 ## Making your own
 
-1. Pick the scheme closest to what you want, then choose **Export Current Theme…** in the Color scheme menu. You get a file with every color, light and dark.
+1. In **Settings ▸ Themes**, choose both palettes and click **Export Current Theme…**. The JSON file combines all the colors from your selected light and dark palettes.
 2. Open it in any text editor and change the name and the colors you want.
-3. Choose **Import Theme…** and pick the file. DiffCode copies it into its themes folder and switches to it.
+3. Choose **Import Theme…** and pick the file. DiffCode copies it into its themes folder. Select its card under **Custom** in either mode to apply it there.
 
-Importing a file with the same name again replaces the copy: that is how a change gets in. You can also edit the copy in the themes folder (**Show Themes Folder** in the same menu); DiffCode reads it again when you switch back to the app.
+Importing a file with the same name again replaces the copy: that is how a change gets in. You can also edit the copy in the themes folder (**Show Themes Folder** on the same page); DiffCode reads it again when you switch back to the app.
 
 | | Themes folder |
 |---|---|

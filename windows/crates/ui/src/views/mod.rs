@@ -17,6 +17,7 @@ mod project_panel;
 mod commit_panel;
 mod sidebar;
 mod terminal_panel;
+mod themes;
 mod viewer_panel;
 
 pub use components::ViewState;

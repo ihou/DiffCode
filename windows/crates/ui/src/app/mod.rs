@@ -260,7 +260,7 @@ pub struct RecentFile {
 
 pub struct App {
     pub settings: Settings,
-    /// The colour scheme `settings.scheme` names, read.
+    /// The combined colour scheme and theme previews.
     pub themes: themes::Themes,
     pub viewer: Viewer,
     pub projects: Vec<Project>,
@@ -409,7 +409,7 @@ impl App {
         viewer.canvas.set_fold_context(settings.fold_context);
         viewer.canvas.set_folds_unchanged(settings.fold_unchanged);
         viewer.canvas.set_split(settings.diff_split.unwrap_or(0.5));
-        let themes = themes::Themes::load(&settings.scheme, settings.themes_dir().as_deref());
+        let themes = themes::Themes::load(&settings.light_scheme, &settings.dark_scheme, settings.themes_dir().as_deref());
         let (sidebar_visible, list_visible, viewer_visible) = (settings.sidebar_visible, settings.list_visible, settings.viewer_visible);
         App {
             settings,

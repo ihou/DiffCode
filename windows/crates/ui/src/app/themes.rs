@@ -3,77 +3,76 @@
 //! use that is edited in place shows its new colours when DiffCode is next brought forward.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::SystemTime;
 
-use super::{App, MenuItem, PlatformRequest};
+use super::{App, PlatformRequest};
 use crate::core::lang::l;
 use crate::core::lf;
 use crate::platform::FileKind;
-use crate::theme_file::{self, ThemeFile, ThemeSpec, BUILTIN_KEYS};
+use crate::theme_file::{self, ThemeFile, ThemeSpec};
 
 /// Settings' scheme key for a theme file: this and the file's name without `.json`.
 pub const CUSTOM_PREFIX: &str = "custom:";
 
-/// The scheme Settings picked, resolved.
+/// Each file is parsed once per refresh, shared by both strips and the active palette.
 pub struct Themes {
-    key: String,
+    dir: Option<PathBuf>,
+    pub custom: Vec<CustomTheme>,
+    light_key: String,
+    dark_key: String,
     spec: ThemeSpec,
-    /// The theme file it came from and when that file last changed, to notice an edit.
-    file: Option<(PathBuf, Option<SystemTime>)>,
 }
 
 impl Themes {
-    /// The scheme `key` names. A theme file that is missing or broken draws in the default colours (the key is kept,
-    /// so it shows again once the file is back).
-    pub fn load(key: &str, dir: Option<&Path>) -> Themes {
-        if let Some(spec) = theme_file::builtin(key) {
-            return Themes { key: key.to_string(), spec: spec.clone(), file: None };
-        }
-        let path = key.strip_prefix(CUSTOM_PREFIX).zip(dir).map(|(stem, dir)| dir.join(format!("{stem}.json")));
-        let spec = path.as_deref().and_then(|p| read(p).ok()).unwrap_or_else(|| {
-            // Gone or broken: DiffCode's own colours, under the name Settings shows for the key.
-            let mut spec = theme_file::standard().clone();
-            if let Some(stem) = key.strip_prefix(CUSTOM_PREFIX) {
-                spec.name = stem.to_string();
-            }
-            spec
-        });
-        let file = path.map(|p| {
-            let stamp = modified(&p);
-            (p, stamp)
-        });
-        Themes { key: key.to_string(), spec, file }
-    }
-
-    pub fn key(&self) -> &str {
-        &self.key
+    pub fn load(light: &str, dark: &str, dir: Option<&Path>) -> Self {
+        let mut themes = Self {
+            dir: dir.map(Path::to_path_buf),
+            custom: vec![],
+            light_key: String::new(),
+            dark_key: String::new(),
+            spec: theme_file::standard().clone(),
+        };
+        themes.refresh();
+        themes.select(light, dark);
+        themes
     }
 
     pub fn spec(&self) -> &ThemeSpec {
         &self.spec
     }
 
-    /// Reads the theme file in use again when it changed since it was read; true when its colours did. A file that
-    /// no longer reads keeps the colours it had.
-    pub fn reload_if_changed(&mut self) -> bool {
-        let Some((path, stamp)) = &mut self.file else { return false };
-        let now = modified(path);
-        if now == *stamp {
-            return false;
-        }
-        *stamp = now;
-        match read(path) {
-            Ok(spec) if spec != self.spec => {
-                self.spec = spec;
-                true
-            }
-            _ => false,
-        }
+    pub fn preview(&self, key: &str) -> Option<&ThemeSpec> {
+        theme_file::builtin(key).or_else(|| self.custom.iter().find(|t| t.key == key).map(|t| &t.spec))
     }
-}
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    fn select(&mut self, light: &str, dark: &str) {
+        let name = |key: &str| {
+            self.preview(key)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| key.strip_prefix(CUSTOM_PREFIX).unwrap_or(&theme_file::standard().name).to_owned())
+        };
+        let name = if light == dark { name(light) } else { format!("{} Light + {} Dark", name(light), name(dark)) };
+        // A missing file keeps its last good colours until it returns, or the selection changes.
+        let side = |key: &str, is_dark: bool, previous: &str| {
+            let fallback = if key == previous { &self.spec } else { theme_file::standard() };
+            self.preview(key).unwrap_or(fallback).side(is_dark).clone()
+        };
+        self.spec = ThemeSpec { name, light: side(light, false, &self.light_key), dark: side(dark, true, &self.dark_key) };
+        light.clone_into(&mut self.light_key);
+        dark.clone_into(&mut self.dark_key);
+    }
+
+    fn refresh(&mut self) {
+        self.custom = self.dir.as_deref().map(custom_themes).unwrap_or_default();
+    }
+
+    pub fn reload_if_changed(&mut self) -> bool {
+        self.refresh();
+        let before = self.spec.clone();
+        self.select(&self.light_key.clone(), &self.dark_key.clone());
+        before != self.spec
+    }
 }
 
 /// A theme file, its colours filled in; named after the file when it has no name of its own.
@@ -88,8 +87,7 @@ fn read(path: &Path) -> Result<ThemeSpec, String> {
 pub struct CustomTheme {
     /// What Settings keeps: `custom:` and the file's name.
     pub key: String,
-    /// The name the file gives, or the file's.
-    pub name: String,
+    pub spec: ThemeSpec,
 }
 
 /// The theme files in `dir` that read, by name.
@@ -102,10 +100,10 @@ pub fn custom_themes(dir: &Path) -> Vec<CustomTheme> {
         .filter_map(|p| {
             let stem = p.file_stem()?.to_string_lossy().into_owned();
             let spec = read(&p).ok()?;
-            Some(CustomTheme { key: format!("{CUSTOM_PREFIX}{stem}"), name: spec.name })
+            Some(CustomTheme { key: format!("{CUSTOM_PREFIX}{stem}"), spec })
         })
         .collect();
-    themes.sort_by_key(|t| (t.name.to_lowercase(), t.key.clone()));
+    themes.sort_by_key(|t| (t.spec.name.to_lowercase(), t.key.clone()));
     themes
 }
 
@@ -114,33 +112,14 @@ fn theme_kind() -> FileKind {
 }
 
 impl App {
-    /// Draws in the scheme `key` names from now on, and keeps it.
-    pub fn choose_scheme(&mut self, key: String) {
-        self.themes = Themes::load(&key, self.settings.themes_dir().as_deref());
-        self.settings.scheme = key;
+    pub fn choose_scheme(&mut self, key: String, dark: bool) {
+        if dark {
+            self.settings.dark_scheme = key;
+        } else {
+            self.settings.light_scheme = key;
+        }
+        self.themes.select(&self.settings.light_scheme, &self.settings.dark_scheme);
         self.settings.save();
-    }
-
-    /// The built-in schemes, the imported ones and the ways to add or change one, for the Settings menu.
-    pub fn scheme_menu(&self) -> Vec<MenuItem> {
-        let current = self.themes.key().to_string();
-        let mut items: Vec<MenuItem> = BUILTIN_KEYS
-            .iter()
-            .map(|&key| MenuItem::new(theme_file::builtin_title(key), move |app| app.choose_scheme(key.into())).checked(current == key))
-            .collect();
-        let custom = self.settings.themes_dir().map(|d| custom_themes(&d)).unwrap_or_default();
-        if !custom.is_empty() {
-            items.push(MenuItem::separator());
-        }
-        for theme in custom {
-            let checked = theme.key == current;
-            items.push(MenuItem::new(theme.name, move |app| app.choose_scheme(theme.key)).checked(checked));
-        }
-        items.push(MenuItem::separator());
-        items.push(MenuItem::new(l("Import Theme…", "导入主题…"), |app| app.present_import_theme()));
-        items.push(MenuItem::new(l("Export Current Theme…", "导出当前主题…"), |app| app.present_export_theme()));
-        items.push(MenuItem::new(l("Show Themes Folder", "打开主题文件夹"), |app| app.show_themes_folder()));
-        items
     }
 
     pub fn present_import_theme(&mut self) {
@@ -151,12 +130,12 @@ impl App {
         });
     }
 
-    /// Copies a theme file into the themes folder, as it is, and draws in it. A file of the same name there is
+    /// Copies a theme file into the themes folder, without changing either selection. A file of the same name there is
     /// replaced: importing a theme again after editing it is how a change gets in.
     pub fn import_theme(&mut self, source: &Path) {
         match self.copy_theme(source) {
-            Ok((key, name, replaced)) => {
-                self.choose_scheme(key);
+            Ok((_, name, replaced)) => {
+                self.themes.reload_if_changed();
                 self.show_toast(if replaced {
                     lf!("Updated the theme “{name}”", "已更新主题“{name}”")
                 } else {
@@ -229,14 +208,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path());
         assert_eq!(app.themes.spec(), standard());
-        app.choose_scheme("dracula".into());
+        app.choose_scheme("dracula".into(), true);
+        app.choose_scheme("dracula".into(), false);
         assert_eq!(app.themes.spec(), builtin("dracula").unwrap());
-        assert_eq!(Settings::load(&dir.path().join("settings.ini")).scheme, "dracula");
+        assert_eq!(Settings::load(&dir.path().join("settings.ini")).light_scheme, "dracula");
         // Unknown, or a theme file that is gone: the default colours, the choice kept.
-        let unknown = Themes::load("monokai", Some(dir.path()));
-        assert_eq!((unknown.key(), unknown.spec()), ("monokai", standard()));
-        let gone = Themes::load("custom:Gone", Some(dir.path()));
-        assert_eq!((gone.key(), gone.spec().name.as_str()), ("custom:Gone", "Gone"));
+        let unknown = Themes::load("monokai", "monokai", Some(dir.path()));
+        assert_eq!((unknown.light_key.as_str(), unknown.spec()), ("monokai", standard()));
+        let gone = Themes::load("custom:Gone", "custom:Gone", Some(dir.path()));
+        assert_eq!((gone.light_key.as_str(), gone.spec().name.as_str()), ("custom:Gone", "Gone"));
         assert_eq!((&gone.spec().light, &gone.spec().dark), (&standard().light, &standard().dark));
     }
 
@@ -247,7 +227,10 @@ mod tests {
         let source = dir.path().join("download.json");
         std::fs::write(&source, "{\"name\": \"Night: Owl\", \"base\": \"dracula\", \"dark\": {\"ui.accent\": \"#82AAFF\"}}").unwrap();
         app.import_theme(&source);
-        assert_eq!(app.settings.scheme, "custom:Night- Owl");
+        assert_eq!(app.themes.spec(), standard());
+        app.choose_scheme("custom:Night- Owl".into(), true);
+        app.choose_scheme("custom:Night- Owl".into(), false);
+        assert_eq!(app.settings.light_scheme, "custom:Night- Owl");
         assert_eq!(app.themes.spec().name, "Night: Owl");
         assert_eq!(app.themes.spec().dark[Slot::Accent], 0x82AAFFFF);
         assert_eq!(app.themes.spec().dark[Slot::Window], builtin("dracula").unwrap().dark[Slot::Window]);
@@ -255,12 +238,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), std::fs::read_to_string(&source).unwrap(), "copied as it is");
         assert!(app.dialog.is_none());
         let listed = custom_themes(&dir.path().join("themes"));
-        assert_eq!(listed, vec![CustomTheme { key: "custom:Night- Owl".into(), name: "Night: Owl".into() }]);
-        let menu: Vec<String> = app.scheme_menu().iter().map(|i| i.title.clone()).collect();
-        assert!(menu.contains(&"Night: Owl".to_string()), "{menu:?}");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "custom:Night- Owl");
+        assert_eq!(listed[0].spec.name, "Night: Owl");
         // Importing the file that is already there changes nothing.
         app.import_theme(&copied);
-        assert_eq!(app.settings.scheme, "custom:Night- Owl");
+        assert_eq!(app.settings.light_scheme, "custom:Night- Owl");
     }
 
     #[test]
@@ -270,7 +253,7 @@ mod tests {
         let source = dir.path().join("vscode.json");
         std::fs::write(&source, "{\"colors\": {\"editor.background\": \"#282A36\"}}").unwrap();
         app.import_theme(&source);
-        assert_eq!(app.settings.scheme, "default");
+        assert_eq!(app.settings.light_scheme, "default");
         let dialog = app.dialog.as_ref().expect("the failure is reported");
         assert!(dialog.message.contains("DiffCode"), "{}", dialog.message);
         assert!(!dir.path().join("themes/vscode.json").exists());
@@ -280,11 +263,36 @@ mod tests {
     fn an_export_reads_back_as_the_same_scheme() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path());
-        app.choose_scheme("solarized".into());
+        app.choose_scheme("solarized".into(), false);
+        app.choose_scheme("dracula".into(), true);
+        assert_eq!(app.themes.spec().light, builtin("solarized").unwrap().light);
+        assert_eq!(app.themes.spec().dark, builtin("dracula").unwrap().dark);
+        assert_eq!(app_in(dir.path()).themes.spec(), app.themes.spec());
         let out = dir.path().join("Mine");
         app.export_theme(&out);
         let text = std::fs::read_to_string(dir.path().join("Mine.json")).unwrap();
-        assert_eq!(ThemeFile::read(&text).unwrap().resolve("x"), *builtin("solarized").unwrap());
+        assert_eq!(ThemeFile::read(&text).unwrap().resolve("x"), *app.themes.spec());
+    }
+
+    #[test]
+    fn changing_appearance_preserves_both_choices() {
+        use crate::app::settings::Appearance;
+        use crate::geom::Color;
+        use crate::platform::Program;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        app.settings.appearance = Appearance::System;
+        app.choose_scheme("solarized".into(), false);
+        let light = Color::rgba(builtin("solarized").unwrap().light[Slot::Window]);
+        let dark = Color::rgba(builtin("dracula").unwrap().dark[Slot::Window]);
+        assert_eq!(app.theme(false).window, light);
+        app.choose_scheme("dracula".into(), true);
+        assert_eq!(app.theme(false).window, light);
+        assert_eq!(app.theme(true).window, dark);
+        app.settings.appearance = Appearance::Light;
+        assert_eq!(app.theme(true).window, light);
+        app.settings.appearance = Appearance::Dark;
+        assert_eq!(app.theme(false).window, dark);
     }
 
     #[test]
@@ -294,7 +302,7 @@ mod tests {
         std::fs::create_dir_all(&themes).unwrap();
         let file = themes.join("Mine.json");
         std::fs::write(&file, "{\"dark\": {\"ui.window\": \"#101010\"}}").unwrap();
-        let mut current = Themes::load("custom:Mine", Some(&themes));
+        let mut current = Themes::load("custom:Mine", "custom:Mine", Some(&themes));
         assert_eq!((current.spec().name.as_str(), current.spec().dark[Slot::Window]), ("Mine", 0x101010FF));
         assert!(!current.reload_if_changed(), "nothing changed");
         std::fs::write(&file, "{\"dark\": {\"ui.window\": \"#202020\"}}").unwrap();

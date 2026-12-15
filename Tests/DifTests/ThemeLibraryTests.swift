@@ -30,10 +30,10 @@ final class ThemeLibraryTests: XCTestCase {
         XCTAssertEqual(library.spec, BuiltinThemes.standard)
         library.use("dracula")
         XCTAssertEqual(library.spec, BuiltinThemes.spec("dracula"))
-        XCTAssertEqual(library.key, "dracula")
+        XCTAssertEqual(library.lightKey, "dracula")
         // Unknown, or a theme file that is gone: the default colours, the choice kept.
         let unknown = ThemeLibrary(key: "monokai", folder: folder)
-        XCTAssertEqual(unknown.key, "monokai")
+        XCTAssertEqual(unknown.lightKey, "monokai")
         XCTAssertEqual(unknown.spec, BuiltinThemes.standard)
         let gone = ThemeLibrary(key: "custom:Gone", folder: folder)
         XCTAssertEqual(gone.spec.name, "Gone", "shown by its name")
@@ -51,7 +51,8 @@ final class ThemeLibraryTests: XCTestCase {
         XCTAssertFalse(imported.replaced)
         let copied = folder.appendingPathComponent("Night- Owl.json")
         XCTAssertEqual(try String(contentsOf: copied, encoding: .utf8), text, "copied as it is")
-        XCTAssertEqual(library.customThemes, [CustomTheme(key: "custom:Night- Owl", name: "Night: Owl")])
+        XCTAssertEqual(library.customThemes.map(\.key), [imported.key])
+        XCTAssertEqual(library.spec, BuiltinThemes.standard)
 
         library.use(imported.key)
         let dracula = try XCTUnwrap(BuiltinThemes.spec("dracula"))
@@ -90,13 +91,35 @@ final class ThemeLibraryTests: XCTestCase {
         XCTAssertEqual(try library.exportCurrent(to: root.appendingPathComponent("Other.theme")).lastPathComponent, "Other.theme")
     }
 
+    func testMixedExportAndRecoveryOfOneSide() throws {
+        let text = ##"{"name":"Night","base":"dracula","dark":{"ui.window":"#282A36"}}"##
+        let file = try write(text, to: "Night.json", in: folder)
+        let library = ThemeLibrary(key: "solarized", dark: "custom:Night", folder: folder)
+        let mixed = library.spec
+        XCTAssertEqual(mixed.name, "Solarized Light + Night Dark")
+        XCTAssertEqual(mixed.light, BuiltinThemes.spec("solarized")?.light)
+        XCTAssertEqual(mixed.dark, BuiltinThemes.spec("dracula")?.dark)
+        let exported = try library.exportCurrent(to: root.appendingPathComponent("Mix.json"))
+        XCTAssertEqual(try ThemeLibrary.read(exported), mixed)
+        try fm.removeItem(at: file)
+        library.reloadIfChanged()
+        XCTAssertEqual(library.spec, mixed)
+        let restarted = ThemeLibrary(key: "solarized", dark: "custom:Night", folder: folder)
+        XCTAssertEqual(restarted.spec.dark, BuiltinThemes.standard.dark)
+        XCTAssertEqual(restarted.spec.light, mixed.light)
+        _ = try write(text, to: "Night.json", in: folder)
+        XCTAssertTrue(restarted.reloadIfChanged())
+        XCTAssertEqual(restarted.spec, mixed)
+    }
+
     func testTheFolderListsTheFilesThatRead() throws {
         _ = try write("{\"name\": \"b theme\", \"dark\": {\"ui.window\": \"#111\"}}", to: "b.json", in: folder)
         _ = try write("{\"dark\": {\"ui.window\": \"#222\"}}", to: "A.json", in: folder)
         _ = try write("{\"dark\": {", to: "broken.json", in: folder)
         _ = try write("{\"dark\": {\"ui.window\": \"#333\"}}", to: "notes.txt", in: folder)
-        XCTAssertEqual(ThemeLibrary.customThemes(in: folder), [CustomTheme(key: "custom:A", name: "A"),
-                                                               CustomTheme(key: "custom:b", name: "b theme")])
+        let listed = ThemeLibrary.customThemes(in: folder)
+        XCTAssertEqual(listed.map(\.key), ["custom:A", "custom:b"])
+        XCTAssertEqual(listed.map(\.name), ["A", "b theme"])
         XCTAssertEqual(ThemeLibrary.customThemes(in: root.appendingPathComponent("nowhere")), [])
     }
 

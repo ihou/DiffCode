@@ -138,6 +138,8 @@ enum DebugHooks {
         case "split": if store.settings.unified { store.viewer.toggleUnified() }
         case "light": store.settings.appearance = .light; store.settings.applyAppearance()
         case "dark": store.settings.appearance = .dark; store.settings.applyAppearance()
+        case "lightscheme": store.settings.chooseScheme(argument, dark: false)
+        case "darkscheme": store.settings.chooseScheme(argument, dark: true)
         case "scheme":
             // "scheme:dracula" / "scheme:custom:Mine", as Settings keeps them.
             store.settings.chooseScheme(argument)
@@ -316,7 +318,7 @@ enum DebugHooks {
             let keys = ["nav.file", "nav.line", "view.wrap", "git.commit"].map { "\($0)=\(store.shortcutLabel($0))" }
             let recording = store.shortcutRecorder.commandID ?? "-"
             FileHandle.standardError.write(Data("keymap: recording=\(recording) mine=\(store.settings.shortcuts.sorted { $0.key < $1.key }) \(keys.joined(separator: " ")) toast=\(store.toast ?? "-")\n".utf8))
-        // "settingssection:git": Settings opened at that group (general, fonts, viewer, git).
+        // "settingssection:git": Settings opened at that group (general, themes, fonts, viewer, git).
         case "settingssection":
             SettingsView.lastSection = SettingsView.Section(rawValue: argument) ?? .general
             store.present(.settings)

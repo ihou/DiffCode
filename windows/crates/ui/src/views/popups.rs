@@ -1087,6 +1087,7 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
         let icon = t.s(15.0);
         let glyph = match section {
             SettingsSection::General => Icon::Settings,
+            SettingsSection::Themes => Icon::Image,
             SettingsSection::Fonts => Icon::TextCaseTitle,
             SettingsSection::Viewer => Icon::DocumentText,
             SettingsSection::Git => Icon::Branch,
@@ -1155,15 +1156,6 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                 if let Some(i) = segmented(ui, Id::new("set-appearance"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &titles, current) {
                     app.settings.appearance = Appearance::ALL[i];
                     app.settings.save();
-                }
-
-                // Built in, or a theme file the user imported (#26); the menu also imports, exports and shows the folder.
-                let r = row(ui, &mut y, &l("Color scheme", "配色方案"));
-                let key = app.themes.key();
-                let title = if crate::theme_file::BUILTIN_KEYS.contains(&key) { crate::theme_file::builtin_title(key) } else { app.themes.spec().name.clone() };
-                if let Some(at) = dropdown_button(ui, Id::new("set-scheme"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &title) {
-                    let items = app.scheme_menu();
-                    app.open_choice_menu(at, items);
                 }
 
                 let r = row(ui, &mut y, &l("Layout", "布局"));
@@ -1259,6 +1251,7 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                     y += t.s(32.0);
                 }
             }
+            SettingsSection::Themes => y = super::themes::page(app, vs, ui, body) + t.s(16.0),
             SettingsSection::Fonts => {
                 let r = row(ui, &mut y, &l("Code font", "代码字体"));
                 let picked = app.settings.code_font.clone();
@@ -1467,7 +1460,8 @@ fn settings_height(app: &App, ui: &Ui, section: SettingsSection, restart: bool, 
     let t = ui.theme;
     let (rows, notes, extra) = match section {
         // Restart Now under the language, and the version with Check Now under the updates.
-        SettingsSection::General => (6 + usize::from(updates), 0, if restart { 32.0 } else { 0.0 } + if updates { 32.0 } else { 0.0 }),
+        SettingsSection::General => (5 + usize::from(updates), 0, if restart { 32.0 } else { 0.0 } + if updates { 32.0 } else { 0.0 }),
+        SettingsSection::Themes => return t.s(super::themes::HEIGHT + 40.0),
         SettingsSection::Fonts => (if app.has_terminal() { 5 } else { 3 }, 0, 0.0),
         // The web pictures' line.
         SettingsSection::Viewer => (5, 1, 0.0),

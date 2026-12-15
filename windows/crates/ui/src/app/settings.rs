@@ -130,17 +130,19 @@ pub const AUTO_FETCH_CHOICES: [u32; 5] = [0, 5, 10, 30, 60];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
+    Themes,
     Fonts,
     Viewer,
     Git,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 4] = [SettingsSection::General, SettingsSection::Fonts, SettingsSection::Viewer, SettingsSection::Git];
+    pub const ALL: [SettingsSection; 5] = [SettingsSection::General, SettingsSection::Themes, SettingsSection::Fonts, SettingsSection::Viewer, SettingsSection::Git];
 
     pub fn title(self) -> String {
         match self {
             SettingsSection::General => l("General", "通用"),
+            SettingsSection::Themes => l("Themes", "主题"),
             SettingsSection::Fonts => l("Fonts", "字体"),
             SettingsSection::Viewer => l("Code View", "代码视图"),
             SettingsSection::Git => l("Git & Tools", "Git 与工具"),
@@ -154,7 +156,8 @@ pub struct Settings {
     /// The colours the window is drawn in, `appearance` picking their light or dark side: a built-in scheme
     /// ("default", "solarized", "dracula") or `custom:` and the name of a file in the themes folder (#26). Kept as
     /// written even when unknown (a later version's, a file since removed): it then draws in the default colours.
-    pub scheme: String,
+    pub light_scheme: String,
+    pub dark_scheme: String,
     pub language: Language,
     /// Code size in the viewer.
     pub font_size: f32,
@@ -319,7 +322,8 @@ impl Default for Settings {
         Settings {
             // First launch is dark; a choice made in Settings is kept.
             appearance: Appearance::Dark,
-            scheme: "default".into(),
+            light_scheme: "default".into(),
+            dark_scheme: "default".into(),
             language: Language::System,
             font_size: 12.0,
             ui_font_size: 13.0,
@@ -444,9 +448,12 @@ impl Settings {
         if let Some(v) = map.get("appearance") {
             s.appearance = Appearance::ALL.into_iter().find(|a| a.key() == *v).unwrap_or(Appearance::Dark);
         }
-        if let Some(v) = map.get("colorScheme").filter(|v| !v.is_empty()) {
-            s.scheme = v.to_string();
-        }
+        let scheme = |key: &str| {
+            map.get(key).filter(|v| !v.is_empty()).or_else(|| map.get("colorScheme").filter(|v| !v.is_empty()))
+                .map(|v| v.to_string()).unwrap_or_else(|| "default".into())
+        };
+        s.light_scheme = scheme("lightColorScheme");
+        s.dark_scheme = scheme("darkColorScheme");
         if let Some(v) = map.get("language") {
             s.language = Language::ALL.into_iter().find(|a| a.key() == *v).unwrap_or(Language::System);
         }
@@ -553,7 +560,8 @@ impl Settings {
         let mut out = Vec::new();
         let mut put = |k: &str, v: String| out.push((k.to_string(), v));
         put("appearance", self.appearance.key().into());
-        put("colorScheme", self.scheme.clone());
+        put("lightColorScheme", self.light_scheme.clone());
+        put("darkColorScheme", self.dark_scheme.clone());
         put("language", self.language.key().into());
         put("fontSize", self.font_size.to_string());
         put("uiFontSize", self.ui_font_size.to_string());
@@ -760,10 +768,10 @@ mod tests {
         let file = dir.path().join("settings.ini");
         let mut s = Settings::load(&file);
         assert_eq!(s.appearance, Appearance::Dark);
-        assert_eq!(s.scheme, "default");
+        assert_eq!(s.light_scheme, "default");
         assert_eq!(s.author_avatars, AuthorAvatars::GitHub);
         s.author_avatars = AuthorAvatars::Letters;
-        s.scheme = "custom:My Theme".into();
+        s.light_scheme = "custom:My Theme".into();
         s.unified = true;
         s.wrap_lines = true;
         s.fold_unchanged = true;
@@ -817,13 +825,13 @@ mod tests {
         std::fs::write(&file, "fontSize=14\nproject=C:\\a\nproject=C:\\b\nfutureKey=kept\n").unwrap();
         let mut main = Settings::load(&file);
         let mut other = Settings::load(&file);
-        main.scheme = "solarized".into();
+        main.light_scheme = "solarized".into();
         main.projects.push(PathBuf::from("C:\\c"));
         main.save();
         other.font_size = 16.0;
         other.save();
         let both = Settings::load(&file);
-        assert_eq!(both.scheme, "solarized");
+        assert_eq!(both.light_scheme, "solarized");
         assert_eq!(both.font_size, 16.0);
         assert_eq!(both.projects, vec![PathBuf::from("C:\\a"), PathBuf::from("C:\\b"), PathBuf::from("C:\\c")]);
         // A key a later version wrote stays; nothing changed, nothing is written.
@@ -848,7 +856,7 @@ mod tests {
         repo.collapsed = vec![PathBuf::from("D:\\work\\app")];
         repo.groups = vec![PathBuf::from("D:\\work")];
         repo.window = Some((50, 60, 900, 700, true));
-        repo.scheme = "dracula".into();
+        repo.light_scheme = "dracula".into();
         repo.save();
         let t = Settings::load(&file);
         assert_eq!(t.projects, vec![PathBuf::from("C:\\a")]);
@@ -856,7 +864,7 @@ mod tests {
         assert!(t.collapsed.is_empty());
         assert!(t.groups.is_empty());
         assert_eq!(t.window, Some((1, 2, 800, 600, false)));
-        assert_eq!(t.scheme, "dracula");
+        assert_eq!(t.light_scheme, "dracula");
     }
 
     /// The floor plan starts where the terminals were (#43): under the diff is the standard plan, full width the one
@@ -916,11 +924,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.ini");
         std::fs::write(&file, "colorScheme=solarized\n").unwrap();
-        assert_eq!(Settings::load(&file).scheme, "solarized");
+        assert_eq!(Settings::load(&file).light_scheme, "solarized");
+        assert_eq!(Settings::load(&file).dark_scheme, "solarized");
+        std::fs::write(&file, "colorScheme=solarized\ndarkColorScheme=dracula\n").unwrap();
+        assert_eq!(Settings::load(&file).light_scheme, "solarized");
+        assert_eq!(Settings::load(&file).dark_scheme, "dracula");
         std::fs::write(&file, "colorScheme=monokai\n").unwrap();
-        assert_eq!(Settings::load(&file).scheme, "monokai");
+        assert_eq!(Settings::load(&file).light_scheme, "monokai");
         std::fs::write(&file, "colorScheme=\n").unwrap();
-        assert_eq!(Settings::load(&file).scheme, "default");
+        assert_eq!(Settings::load(&file).light_scheme, "default");
         assert_eq!(Settings::load(&file).themes_dir(), Some(dir.path().join("themes")));
     }
 

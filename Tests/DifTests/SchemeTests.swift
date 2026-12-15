@@ -67,17 +67,39 @@ final class SchemeTests: XCTestCase {
         XCTAssertEqual(TerminalTheme(dracula.dark).background, 0x282A36)
     }
 
+    func testLegacyChoiceAndPartialMigration() throws {
+        let domain = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("solarized", forKey: "colorScheme")
+        let legacy = Settings(defaults: defaults)
+        XCTAssertEqual(legacy.lightScheme, "solarized")
+        XCTAssertEqual(legacy.darkScheme, "solarized")
+        defaults.set("dracula", forKey: "darkColorScheme")
+        let migrated = Settings(defaults: defaults)
+        migrated.save()
+        defaults.removeObject(forKey: "colorScheme")
+        for mode in Settings.Appearance.allCases {
+            migrated.appearance = mode
+            migrated.save()
+            let restored = Settings(defaults: defaults)
+            XCTAssertEqual(restored.lightScheme, "solarized")
+            XCTAssertEqual(restored.darkScheme, "dracula")
+        }
+    }
+
     /// Picking a scheme is saved, announced once, and reaches the terminals and the commit graph.
     func testChoosingASchemeIsSavedAndReachesTerminalsAndTheGraph() {
         let settings = Settings.shared
         let defaults = UserDefaults.standard
         let saved = defaults.persistentDomain(forName: Settings.domain)
-        let before = settings.scheme
+        let before = (settings.lightScheme, settings.darkScheme)
         let heard = Counter()
         let observer = NotificationCenter.default.addObserver(forName: .difSchemeChanged, object: nil, queue: nil) { _ in heard.count += 1 }
         defer {
             NotificationCenter.default.removeObserver(observer)
-            settings.chooseScheme(before)
+            settings.chooseScheme(before.0, dark: false)
+            settings.chooseScheme(before.1, dark: true)
             if let saved { defaults.setPersistentDomain(saved, forName: Settings.domain) } else { defaults.removePersistentDomain(forName: Settings.domain) }
         }
 
@@ -85,8 +107,8 @@ final class SchemeTests: XCTestCase {
         heard.count = 0
         let revision = ThemeLibrary.shared.revision
         settings.chooseScheme("solarized")
-        XCTAssertEqual(settings.scheme, "solarized")
-        XCTAssertEqual(defaults.string(forKey: "colorScheme"), "solarized")
+        XCTAssertEqual(settings.lightScheme, "solarized")
+        XCTAssertEqual(defaults.string(forKey: "darkColorScheme"), "solarized")
         XCTAssertEqual(heard.count, 1)
         XCTAssertEqual(ThemeLibrary.shared.revision, revision + 1)
         settings.chooseScheme("solarized")
@@ -97,14 +119,17 @@ final class SchemeTests: XCTestCase {
         XCTAssertEqual(rgb(Palette.window, dark: false), 0xFDF6E3)
         XCTAssertEqual(Self.rgb(ThemeLibrary.shared.canvasTheme(dark: true).background), 0x002B36)
 
-        settings.chooseScheme("dracula")
-        XCTAssertEqual(defaults.string(forKey: "colorScheme"), "dracula")
+        settings.chooseScheme("dracula", dark: true)
+        XCTAssertEqual(defaults.string(forKey: "lightColorScheme"), "solarized")
+        XCTAssertEqual(TerminalTheme.current(for: NSAppearance(named: .aqua)!).background, 0xFDF6E3)
+        XCTAssertEqual(rgb(Palette.window, dark: false), 0xFDF6E3)
+        XCTAssertEqual(defaults.string(forKey: "darkColorScheme"), "dracula")
         XCTAssertEqual(heard.count, 2)
         XCTAssertEqual(rgb(GraphLanes.color(0), dark: true), 0xBD93F9)
         XCTAssertEqual(rgb(Palette.onAccent, dark: true), 0x282A36)
 
         settings.chooseScheme("default")
-        XCTAssertEqual(defaults.string(forKey: "colorScheme"), "default")
+        XCTAssertEqual(defaults.string(forKey: "darkColorScheme"), "default")
         XCTAssertEqual(heard.count, 3)
         XCTAssertEqual(TerminalTheme.current(for: NSAppearance(named: .aqua)!).background, 0xFFFFFF)
         XCTAssertEqual(rgb(GraphLanes.color(0), dark: false), 0x5C92F7)

@@ -861,11 +861,12 @@ struct SettingsView: View {
 
     /// The groups Settings is in, listed down its left side.
     enum Section: String, CaseIterable {
-        case general, fonts, viewer, git
+        case general, themes, fonts, viewer, git
 
         var title: String {
             switch self {
             case .general: L("General", "通用")
+            case .themes: L("Themes", "主题")
             case .fonts: L("Fonts", "字体")
             case .viewer: L("Code View", "代码视图")
             case .git: L("Git & Tools", "Git 与工具")
@@ -875,6 +876,7 @@ struct SettingsView: View {
         var symbol: String {
             switch self {
             case .general: "gearshape"
+            case .themes: "paintpalette"
             case .fonts: "textformat.size"
             case .viewer: "doc.text.magnifyingglass"
             case .git: "arrow.triangle.branch"
@@ -924,17 +926,13 @@ struct SettingsView: View {
         }
         .onAppear { store.settings.reloadLanguage() }
         .task {
-            let themeFolder = ThemeLibrary.shared.folder
             let canRunAI = AppEnvironment.canRunAI
             async let loadedFamilies = Task.detached(priority: .userInitiated) { MonospaceFonts.installed() }.value
             async let loadedEditors = Task.detached(priority: .userInitiated) { EditorDetection.installed() }.value
             async let loadedAITools = Task.detached(priority: .userInitiated) {
                 canRunAI ? AICommand.installed(searching: AppEnvironment.toolEnvironment(waitingUpTo: 5)["PATH"] ?? "") : []
             }.value
-            async let loadedThemes = Task.detached(priority: .userInitiated) {
-                ThemeLibrary.customThemes(in: themeFolder)
-            }.value
-            let (newFamilies, newEditors, newAITools, newThemes) = await (loadedFamilies, loadedEditors, loadedAITools, loadedThemes)
+            let (newFamilies, newEditors, newAITools) = await (loadedFamilies, loadedEditors, loadedAITools)
             if newFamilies != families {
                 Self.cachedFamilies = newFamilies
                 families = newFamilies
@@ -947,7 +945,6 @@ struct SettingsView: View {
                 Self.cachedAITools = newAITools
                 aiTools = newAITools
             }
-            ThemeLibrary.shared.applyCustomThemes(newThemes)
         }
         .onChange(of: store.settings.appearance) { _, _ in
             store.settings.save()
@@ -982,6 +979,7 @@ struct SettingsView: View {
     @ViewBuilder private func page(_ section: Section) -> some View {
         switch section {
         case .general: generalPage
+        case .themes: ThemesPage(store: store)
         case .fonts: fontsPage
         case .viewer: viewerPage
         case .git: gitPage
@@ -1017,7 +1015,6 @@ struct SettingsView: View {
                 .labelsHidden()
                 .frame(width: UI.s(240), alignment: .trailing)
             }
-            row(L("Color scheme", "配色方案")) { schemePicker(settings.scheme) }
             row(L("Layout", "布局")) {
                 LayoutChoices()
             }
@@ -1285,34 +1282,6 @@ struct SettingsView: View {
             ForEach(choices, id: \.self) { family in
                 Text(family == missing ? family + L(" (not installed)", "（未安装）") : family).tag(String?.some(family))
             }
-        }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .frame(width: UI.s(240), alignment: .trailing)
-    }
-
-    /// The built-in schemes, the imported ones and the ways to add or change one (#26).
-    private func schemePicker(_ current: String) -> some View {
-        let library = ThemeLibrary.shared
-        let (importing, exporting, folder) = ("\u{0}import", "\u{0}export", "\u{0}folder")
-        let listed = BuiltinThemes.keys.contains(current) || library.customThemes.contains { $0.key == current }
-        return Picker("", selection: Binding(get: { current }, set: { key in
-            switch key {
-            case importing: store.presentImportTheme()
-            case exporting: store.presentExportTheme()
-            case folder: store.showThemesFolder()
-            default: store.settings.chooseScheme(key)
-            }
-        })) {
-            ForEach(BuiltinThemes.keys, id: \.self) { Text(BuiltinThemes.title($0)).tag($0) }
-            if !library.customThemes.isEmpty || !listed { Divider() }
-            ForEach(library.customThemes) { Text($0.name).tag($0.key) }
-            // A theme file that is gone: shown by its name, drawn in the default colours.
-            if !listed { Text(library.spec.name).tag(current) }
-            Divider()
-            Text(L("Import Theme…", "导入主题…")).tag(importing)
-            Text(L("Export Current Theme…", "导出当前主题…")).tag(exporting)
-            Text(L("Show Themes Folder", "打开主题文件夹")).tag(folder)
         }
         .pickerStyle(.menu)
         .labelsHidden()

@@ -114,9 +114,8 @@ final class Settings {
     }
 
     var appearance: Appearance
-    /// The colours the window is drawn in: a built-in scheme's key, or `custom:` and the name of a theme file in the themes
-    /// folder (#26). `appearance` picks their light or dark side.
-    var scheme: String
+    var lightScheme: String
+    var darkScheme: String
     /// The language chosen in Settings. What this launch shows is `Localization.isChinese`.
     var language: Language
     var fontSize: Double
@@ -221,7 +220,12 @@ final class Settings {
         self.defaults = defaults
         // First launch is dark, as Android Studio's default theme is; a choice made in Settings is kept.
         appearance = Appearance(rawValue: defaults.string(forKey: "appearance") ?? "") ?? .dark
-        scheme = defaults.string(forKey: "colorScheme").flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        func scheme(_ key: String) -> String? {
+            defaults.string(forKey: key).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let legacy = scheme("colorScheme") ?? "default"
+        lightScheme = scheme("lightColorScheme") ?? legacy
+        darkScheme = scheme("darkColorScheme") ?? legacy
         language = Language.stored(in: defaults)
         fontSize = defaults.object(forKey: "fontSize") as? Double ?? 12
         uiFontSize = min(Self.uiFontRange.upperBound, max(Self.uiFontRange.lowerBound, defaults.object(forKey: "uiFontSize") as? Double ?? 13))
@@ -288,7 +292,8 @@ final class Settings {
 
     func save() {
         defaults.set(appearance.rawValue, forKey: "appearance")
-        defaults.set(scheme, forKey: "colorScheme")
+        defaults.set(lightScheme, forKey: "lightColorScheme")
+        defaults.set(darkScheme, forKey: "darkColorScheme")
         defaults.set(fontSize, forKey: "fontSize")
         defaults.set(uiFontSize, forKey: "uiFontSize")
         defaults.set(terminalFontSize, forKey: "terminalFontSize")
@@ -406,14 +411,12 @@ final class Settings {
         }
     }
 
-    /// Picks a colour scheme by its key and redraws with it: SwiftUI views follow by themselves, AppKit views that keep
-    /// colours of their own hear `difSchemeChanged`. A theme file is read again even when it is the one in use.
-    func chooseScheme(_ key: String) {
-        if key != scheme {
-            scheme = key
-            save()
-        }
-        ThemeLibrary.shared.use(key)
+    /// Omitting the side keeps the debug command that sets both at once.
+    func chooseScheme(_ key: String, dark: Bool? = nil) {
+        if dark != true { lightScheme = key }
+        if dark != false { darkScheme = key }
+        save()
+        ThemeLibrary.shared.use(lightScheme, dark: darkScheme)
     }
 }
 

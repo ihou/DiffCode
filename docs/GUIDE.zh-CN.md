@@ -55,7 +55,7 @@
 | 文件名搜索 | `⇧⌘O`，驼峰模糊匹配（`cvm` → `CartViewModel.kt`），`名称:42` 直接跳到行 |
 | 全局字符串搜索 | `⇧⌘F`，基于 `git grep`，支持大小写 / 整词 / 正则 / 文件掩码，可跨所有项目，带预览 |
 | 随处搜索 | 双击 `⇧`，文件和操作一起搜 |
-| 其他 | 图片对比、文件内查找、忽略空白、深色（默认）/ 浅色 / 跟随系统；配色方案：默认、Solarized、Dracula，或导入自己的主题文件（格式见 [themes/README.zh-CN.md](../themes/README.zh-CN.md)）；代码、界面、终端三处字号可分别调整；界面语言 跟随系统 / English / 简体中文 |
+| 其他 | 图片对比、文件内查找、忽略空白、深色（默认）/ 浅色 / 跟随系统；在「设置 ▸ 主题」中可为浅色、深色分别选择默认、Solarized、Dracula，或导入自己的主题文件（格式见 [themes/README.zh-CN.md](../themes/README.zh-CN.md)）；代码、界面、终端三处字号可分别调整；界面语言 跟随系统 / English / 简体中文 |
 
 语法高亮覆盖 Kotlin、Java、Swift、JS/TS、Python、Go、Rust、C/C++、C#、Dart、Groovy、XML、JSON、YAML、Markdown 等。
 

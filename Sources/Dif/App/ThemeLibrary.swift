@@ -6,18 +6,16 @@ import UniformTypeIdentifiers
 struct CustomTheme: Equatable, Identifiable {
     /// What Settings keeps: `custom:` and the file's name.
     let key: String
-    /// The name the file gives, or the file's.
-    let name: String
+    let spec: ThemeSpec
+    var name: String { spec.name }
     var id: String { key }
 }
 
-/// The colour scheme in use (#26): one DiffCode comes with, or a theme file the user imported into the themes folder
-/// (`~/Library/Application Support/DiffCode/Themes`). Customising one is exporting it, editing the file and importing
-/// it again; a file in use that is edited in place shows its new colours when DiffCode is next brought forward.
+/// Combines independently selected light and dark palettes for all renderers and JSON export.
 @MainActor
 @Observable
 final class ThemeLibrary {
-    static let shared = ThemeLibrary(key: Settings.shared.scheme, folder: defaultFolder)
+    static let shared = ThemeLibrary(key: Settings.shared.lightScheme, dark: Settings.shared.darkScheme, folder: defaultFolder)
 
     /// Settings' scheme key for a theme file: this and the file's name without `.json`.
     nonisolated static let customPrefix = "custom:"
@@ -33,8 +31,9 @@ final class ThemeLibrary {
     }
 
     let folder: URL
-    /// The key Settings keeps, resolved.
-    private(set) var key: String
+    /// The selected keys survive missing or unreadable files.
+    private(set) var lightKey: String
+    private(set) var darkKey: String
     private(set) var spec: ThemeSpec
     /// Counts the changes of `spec`: views that keep colours of their own compare it with the one theirs came from.
     private(set) var revision = 0
@@ -42,49 +41,56 @@ final class ThemeLibrary {
     /// The theme files in the folder that read, by name, as of the last look (`refreshCustomThemes`).
     private(set) var customThemes: [CustomTheme] = []
 
-    /// The theme file the scheme came from and when that file last changed, to notice an edit.
-    @ObservationIgnored private var file: (url: URL, modified: Date?)?
     @ObservationIgnored private var canvasThemes: [Bool: CanvasTheme] = [:]
+    // Retain the last good colours while a selected file is being edited or is missing.
+    private var selected: [String: ThemeSpec] = [:]
 
-    init(key: String, folder: URL) {
+    init(key: String, dark: String? = nil, folder: URL) {
         self.folder = folder
-        self.key = key
-        let (spec, file) = Self.load(key, folder: folder)
-        self.spec = spec
-        self.file = file
-        chrome = ChromeColors(spec)
+        lightKey = key
+        darkKey = dark ?? key
+        spec = BuiltinThemes.standard
+        chrome = ChromeColors(BuiltinThemes.standard)
         customThemes = Self.customThemes(in: folder)
+        spec = resolve()
+        chrome = ChromeColors(spec)
     }
 
-    /// Draws in the scheme `key` names from now on. A theme file is read again even when it is already in use.
-    func use(_ key: String) {
-        let (spec, file) = Self.load(key, folder: folder)
-        self.key = key
-        self.file = file
-        apply(spec)
+    func preview(_ key: String) -> ThemeSpec {
+        if let spec = BuiltinThemes.spec(key) { return spec }
+        if let spec = customThemes.first(where: { $0.key == key })?.spec ?? selected[key] { return spec }
+        var fallback = BuiltinThemes.standard
+        if key.hasPrefix(Self.customPrefix) { fallback.name = String(key.dropFirst(Self.customPrefix.count)) }
+        return fallback
     }
 
-    /// Reads the folder's list of themes again, and the theme file in use when it changed since it was read. A file
-    /// that no longer reads keeps the colours it had. True when the colours changed.
+    private func resolve() -> ThemeSpec {
+        let light = preview(lightKey)
+        let dark = darkKey == lightKey ? light : preview(darkKey)
+        selected = [lightKey: light]
+        selected[darkKey] = dark
+        if lightKey == darkKey { return light }
+        return ThemeSpec(name: "\(light.name) Light + \(dark.name) Dark", light: light.light, dark: dark.dark)
+    }
+
+    func use(_ key: String, dark: String? = nil) {
+        lightKey = key
+        darkKey = dark ?? key
+        apply(resolve())
+    }
+
     @discardableResult
     func reloadIfChanged() -> Bool {
+        let before = revision
         refreshCustomThemes()
-        guard var file else { return false }
-        let now = Self.modificationDate(file.url)
-        guard now != file.modified else { return false }
-        file.modified = now
-        self.file = file
-        guard let spec = try? Self.read(file.url), spec != self.spec else { return false }
-        apply(spec)
-        return true
+        return before != revision
     }
 
-    func refreshCustomThemes() {
-        applyCustomThemes(Self.customThemes(in: folder))
-    }
-
-    func applyCustomThemes(_ themes: [CustomTheme]) {
-        if themes != customThemes { customThemes = themes }
+    private func refreshCustomThemes() {
+        let themes = Self.customThemes(in: folder)
+        guard themes != customThemes else { return }
+        customThemes = themes
+        apply(resolve())
     }
 
     /// The canvas colours of the scheme's light or dark side, made once per change.
@@ -144,21 +150,6 @@ final class ThemeLibrary {
 
     // MARK: Files
 
-    /// The scheme `key` names, and the theme file it came from with when that file last changed. A theme file that is
-    /// missing or broken draws in the default colours under its own name: the key is kept, so it shows again once the
-    /// file is back.
-    nonisolated static func load(_ key: String, folder: URL) -> (ThemeSpec, (url: URL, modified: Date?)?) {
-        if let spec = BuiltinThemes.spec(key) { return (spec, nil) }
-        guard key.hasPrefix(customPrefix) else { return (BuiltinThemes.standard, nil) }
-        let stem = String(key.dropFirst(customPrefix.count))
-        let url = folder.appendingPathComponent(stem + ".json")
-        let modified = modificationDate(url)
-        if let spec = try? read(url) { return (spec, (url, modified)) }
-        var spec = BuiltinThemes.standard
-        spec.name = stem
-        return (spec, (url, modified))
-    }
-
     /// A theme file, its colours filled in; named after the file when it has no name of its own.
     nonisolated static func read(_ url: URL) throws -> ThemeSpec {
         try ThemeFile.read(text(try Data(contentsOf: url))).resolve(fallbackName: url.deletingPathExtension().lastPathComponent)
@@ -171,7 +162,7 @@ final class ThemeLibrary {
             .filter { $0.pathExtension.lowercased() == "json" }
             .compactMap { url in
                 guard let spec = try? read(url) else { return nil }
-                return CustomTheme(key: customPrefix + url.deletingPathExtension().lastPathComponent, name: spec.name)
+                return CustomTheme(key: customPrefix + url.deletingPathExtension().lastPathComponent, spec: spec)
             }
             .sorted { ($0.name.lowercased(), $0.key) < ($1.name.lowercased(), $1.key) }
     }
@@ -181,10 +172,6 @@ final class ThemeLibrary {
             throw ThemeFileError(message: L("Couldn't read the file: it isn't UTF-8 text.", "无法读取文件：它不是 UTF-8 文本。"))
         }
         return text
-    }
-
-    private nonisolated static func modificationDate(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 }
 
@@ -207,7 +194,6 @@ extension AppStore {
     func importTheme(from url: URL) {
         do {
             let imported = try ThemeLibrary.shared.importTheme(from: url)
-            settings.chooseScheme(imported.key)
             showToast(imported.replaced ? L("Updated the theme “\(imported.name)”", "已更新主题“\(imported.name)”")
                                         : L("Imported the theme “\(imported.name)”", "已导入主题“\(imported.name)”"))
         } catch {

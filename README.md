@@ -70,7 +70,7 @@ Coding agents write more of the code now, and teammates keep pushing theirs, so 
 - Stashes, blame (annotate) with commit details on hover, history of a file or of the selected lines, and *Compare with Branch* to review everything an agent did since it branched off — committed and uncommitted together, with the commits only on each side a click away.
 
 **Everything else**
-- Dark, light or system appearance, in DiffCode's own colors, Solarized, Dracula or [a theme of your own](themes/README.md): export one, change the colors, import it. English or Simplified Chinese interface. Your choice of font for code and for the terminal (say, the Nerd Font your prompt draws its icons with), and separate font sizes for code, interface and terminal.
+- Dark, light or system appearance. In **Settings ▸ Themes**, choose separate light and dark palettes from DiffCode's own colors, Solarized, Dracula or [a theme of your own](themes/README.md). English or Simplified Chinese interface. Your choice of font for code and for the terminal (say, the Nerd Font your prompt draws its icons with), and separate font sizes for code, interface and terminal.
 - A shortcut for everything. Press `⌘/` in the app to see them all; click one to change it to your own, and carry them to another computer in a file.
 
 ## Screenshots
