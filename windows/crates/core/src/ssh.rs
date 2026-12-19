@@ -1,21 +1,26 @@
 //! Repositories on other computers (#13), reached with the system's `ssh` and the user's keys, agent and
-//! `~/.ssh/config`. Each computer gets a few long-lived ssh connections, each running a POSIX shell that DiffCode sends
-//! commands to: a refresh costs a round trip per command rather than an ssh handshake (the ssh that comes with Windows
-//! cannot share one connection between several runs, so this works the same everywhere). A command's output comes back
-//! framed by its length, so file contents arrive byte for byte. The conversation is the same as the Mac's.
+//! `~/.ssh/config`. A Unix computer gets a few long-lived ssh connections, each running a POSIX shell that DiffCode
+//! sends commands to: a refresh costs a round trip per command rather than an ssh handshake (the ssh that comes with
+//! Windows cannot share one connection between several runs, so this works the same everywhere). A command's output
+//! comes back framed by its length, so file contents arrive byte for byte. The conversation is the same as the Mac's.
 //!
 //! Such a repository's folder is kept as `ssh://me@server:2222/srv/app` in a `PathBuf`: the code that joins paths
 //! keeps working, and `location` tells it apart from a folder on this computer (`Path::join` on Windows puts a
 //! backslash in; it is read as a slash).
 //!
-//! A computer that runs Windows has no `/bin/sh`. Its ssh hands the command to `cmd.exe`, which runs the Git Bash
-//! the machine has instead (see `shell_command`), so the conversation after that is the same as with a Unix one.
+//! A computer that runs Windows has no `/bin/sh`. Its ssh hands the command to `cmd.exe`. A Git Bash there that reads
+//! commands from standard input (`bash -s`) busy-waits on the pipe between commands under sshd, burning a core and
+//! growing in memory until it is killed, so no shell of ours is ever left waiting for more input there. Every piece
+//! of work on a Windows computer is one script for one ssh run: a refresh sends all its commands in one complete
+//! script (`run_all`), the ssh runs `bash -c "base64 -d > file && /bin/bash file"` on a script file, and each command
+//! in it still answers with its own `@@DC` frame. The script is run by path, never read as a conversation from stdin.
 //! Git's paths there come back as `E:/work/app` rather than `/srv/app`; `is_absolute_there` takes both.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -437,44 +442,194 @@ fn launch(target: &Target, shell: &Shell) -> (PathBuf, Vec<String>) {
 
 /// What ssh is told to run there, for the shell an earlier connection found.
 ///
-/// On a Unix computer that is `exec /bin/sh`. A computer that runs Windows has no such file: its ssh hands the
-/// command to `cmd.exe`, so it is a command that shell takes, and what it starts is the Git Bash the machine has —
-/// which speaks the same shell language as `/bin/sh` for everything sent after this (see `PRELUDE`). `-s` reads
-/// the conversation from standard input, exactly as the commands are sent.
+/// On a Unix computer that is `exec /bin/sh`, a shell that reads commands from standard input for as long as the
+/// connection lasts. A Windows computer is never given such a shell: see `windows_script_command`.
 fn shell_command(shell: &Shell) -> String {
     match shell {
-        Shell::Windows(command) => command.clone(),
+        // A Windows computer never gets here: its work runs as script files (see `windows_script_command`).
+        Shell::Windows(_) => String::new(),
         Shell::Posix => "exec /bin/sh".to_string(),
     }
 }
 
-/// The command that starts the Git Bash at `path`, reading the conversation from standard input (`-s`).
+/// The command that runs one complete script on a Windows computer: the Git Bash at `path` writes standard input
+/// (the script in base64) to a file of its own and runs that file with `/bin/bash`.
 ///
-/// `-s` is what the conversation needs: a shell that reads the script as it arrives, one line at a time, so a
-/// command runs while the connection stays open.
+/// Never `bash -s`: a Git Bash reading commands from standard input under sshd busy-waits on that pipe between
+/// commands, burning a core and growing in memory until it is killed. A script file is read from disk and its
+/// process ends with it, so nothing is left waiting. `path` is quoted for `cmd.exe`, which is what a Windows sshd
+/// hands a command to unless DefaultShell was changed.
 ///
-/// Written for `cmd.exe`, which is what a Windows `sshd` hands a command to unless DefaultShell was changed. A
-/// `sshd` set to PowerShell is not served: it reads `"…\bash.exe" -s` as a string rather than a command, and would
-/// need `&` in front, which `cmd.exe` does not take; the connection then fails with PowerShell's own words.
-///
-/// The catch is a Windows quirk: the first line of each piece of input loses its first two characters before bash
-/// sees it — `echo AAA` arrives as `u` and `cho` — however exactly ssh carried the bytes (checked with `od -c` on
-/// the other side). Every line after it arrives whole. `PAD` therefore opens each piece, so what is lost is a
-/// comment nobody needs.
-fn windows_shell(path: &str) -> String {
-    format!("\"{path}\" -s")
+/// The script comes in base64 through standard input, which is a file here, not a pipe: through a pipe the first
+/// two bytes are lost on the way in. The script is written under `/tmp` as Git Bash names it and removes itself
+/// when it ends (the command removes it after bash returns, and bash's own EXIT trap removes its output folder).
+fn windows_script_command(path: &str, script: &str) -> String {
+    let path = path.replace('\\', "/");
+    // Not `exec`: the outer shell must outlive bash to remove the script file, and it returns bash's own status.
+    // The EXIT trap removes the script also when the connection goes away and sshd signals the shell.
+    format!("\"{path}\" -c \"trap 'rm -f {script}' EXIT; trap 'exit 1' HUP INT TERM; base64 -d > {script} && /bin/bash {script}\"")
+}
+
+/// The frames a script printed, in order: `@@DC <status> <outlen> <errlen>` and then that many bytes of each output.
+fn frames(data: &[u8]) -> Vec<Reply> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(found) = data[at..].windows(6).position(|w| w == b"\n@@DC ") {
+        let start = at + found + 6;
+        let Some(eol) = data[start..].iter().position(|b| *b == b'\n') else { break };
+        let head = String::from_utf8_lossy(&data[start..start + eol]);
+        let fields: Vec<&str> = head.split(' ').collect();
+        let body = start + eol + 1;
+        let parsed = (fields.len() == 3)
+            .then(|| Some((fields[0].parse::<i32>().ok()?, fields[1].parse::<usize>().ok()?, fields[2].parse::<usize>().ok()?)))
+            .flatten();
+        let Some((status, out_len, err_len)) = parsed else { at = body; continue };
+        if data.len() < body + out_len + err_len { break; }
+        out.push(Reply {
+            status,
+            output: data[body..body + out_len].to_vec(),
+            error: data[body + out_len..body + out_len + err_len].to_vec(),
+        });
+        at = body + out_len + err_len;
+    }
+    out
+}
+
+/// Runs one complete script on a Windows computer: one ssh, the script (base64) on its standard input from a local
+/// file, and ssh's own output in local files. Returns what the script printed. Never a pipe: through one ssh on
+/// Windows loses bytes, and a process waiting on one may never see its end.
+fn execute_windows(target: &Target, bash: &str, script: &str, cancel: Option<&crate::git::CancelToken>) -> Result<Vec<u8>, Error> {
+    if cancel.is_some_and(crate::git::CancelToken::is_cancelled) {
+        return Err(Error { kind: Kind::Network, target: target.clone(), detail: l("Cancelled", "已取消").to_string() });
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("diffcode-ssh-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| Error { kind: Kind::Network, target: target.clone(), detail: e.to_string() })?;
+    let (input, output, errors) = (dir.join("in"), dir.join("out"), dir.join("err"));
+    let write = || -> std::io::Result<()> {
+        std::fs::write(&input, base64_lines(script.as_bytes()))?;
+        std::fs::File::create(&output)?;
+        std::fs::File::create(&errors)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(Error { kind: Kind::Network, target: target.clone(), detail: e.to_string() });
+    }
+    let remote = format!("/tmp/diffcode-{}-{n}.sh", std::process::id());
+    let mut args = ssh_arguments(target);
+    args.push(windows_script_command(bash, &remote));
+    let mut command = Command::new(program());
+    command.args(&args);
+    crate::git::hide_console(&mut command);
+    let spawned = (|| -> std::io::Result<std::process::ExitStatus> {
+        let stdin = std::fs::File::open(&input)?;
+        let stdout = std::fs::File::create(&output)?;
+        let stderr = std::fs::File::create(&errors)?;
+        command.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+        let mut child = command.spawn()?;
+        if let Some(token) = cancel {
+            token.attach(child.id());
+        }
+        let status = child.wait();
+        if let Some(token) = cancel {
+            token.detach();
+        }
+        status
+    })();
+    let status = match spawned {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(Error { kind: Kind::Network, target: target.clone(), detail: lf!("Could not run ssh: {e}", "无法运行 ssh：{e}").to_string() });
+        }
+    };
+    let data = std::fs::read(&output).unwrap_or_default();
+    let said = String::from_utf8_lossy(&std::fs::read(&errors).unwrap_or_default()).trim().to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    if cancel.is_some_and(crate::git::CancelToken::is_cancelled) {
+        return Err(Error { kind: Kind::Network, target: target.clone(), detail: l("Cancelled", "已取消").to_string() });
+    }
+    if frames(&data).is_empty() {
+        if status.code() == Some(255) {
+            let said = if said.is_empty() { l("The connection closed.", "连接已断开。").to_string() } else { said };
+            return Err(Error::classify(&said, target));
+        }
+        let detail = if said.is_empty() { l("The script there did not run.", "那里的脚本没有运行。").to_string() } else { said };
+        return Err(Error { kind: Kind::Remote, target: target.clone(), detail });
+    }
+    Ok(data)
+}
+
+/// Runs one command on a Windows computer as a complete script, in one ssh.
+fn run_windows(target: &Target, bash: &str, command: &str, input: Option<&[u8]>, cancel: Option<&crate::git::CancelToken>) -> Result<Reply, Error> {
+    let script = format!("{PRELUDE}{}", request(command, input));
+    let data = execute_windows(target, bash, &script, cancel)?;
+    let mut replies = frames(&data);
+    if replies.is_empty() {
+        return Err(Error { kind: Kind::Remote, target: target.clone(), detail: l("Unexpected reply.", "无法理解的回复。").to_string() });
+    }
+    Ok(replies.remove(0))
+}
+
+/// Whether the computer there runs Windows, found out now when it was not tried yet (the first look at one costs the
+/// connections that tell it apart from a Unix computer). An error when the computer could not be reached.
+pub fn is_windows(target: &Target) -> Result<bool, Error> {
+    if matches!(shell_for(target), Shell::Windows(_)) {
+        return Ok(true);
+    }
+    match connection(target).acquire()? {
+        Attached::Scripts(_) => {
+            connection(target).release_script(None);
+            Ok(true)
+        }
+        Attached::Session(session) => {
+            connection(target).release(session);
+            Ok(false)
+        }
+    }
+}
+
+/// Said when a script answered with fewer frames than it was given commands: one of its answers was lost on the way,
+/// which is not something to guess around.
+pub fn unexpected_reply() -> String {
+    l("The reply to a command there was lost.", "那里有一条命令的回复丢失了。").to_string()
+}
+
+/// Runs `commands` on a Windows computer in one ssh: one script with one `@@DC` frame per command, in order. Blocks,
+/// after the writes asked before it. Only for a computer already known to run Windows (see `windows_bash`).
+pub fn run_all(target: &Target, commands: &[String], cancel: Option<&crate::git::CancelToken>) -> Result<Vec<Reply>, Error> {
+    if commands.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !WRITING.get() {
+        wait_for_writes(target);
+    }
+    connection(target).run_all(commands, cancel)
+}
+
+/// The answers a batch script printed, one per command it was given: a script that answered with fewer frames than
+/// commands lost one of them on the way, which is said plainly rather than by handing one command another's answer.
+fn batch_replies(target: &Target, data: &[u8], expected: usize) -> Result<Vec<Reply>, Error> {
+    let replies = frames(data);
+    if replies.len() != expected {
+        return Err(Error { kind: Kind::Remote, target: target.clone(), detail: l("Unexpected reply.", "无法理解的回复。").to_string() });
+    }
+    Ok(replies)
 }
 
 /// Opens each piece of input sent there: the line whose first two characters the shell loses. A comment, so that
 /// losing them costs nothing.
 const PAD: &str = "# padding: the first two characters of this line are lost on the way in\n";
 
-/// How a computer there starts the shell the conversation goes through.
+/// How a computer there runs what it is asked to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shell {
-    /// `exec /bin/sh`: every Unix computer, and what is tried first everywhere.
+    /// `exec /bin/sh`: every Unix computer, and what is tried first everywhere. Its shell stays open for more.
     Posix,
-    /// Windows: the command that starts its Git Bash (see `windows_shell`).
+    /// Windows: where its Git Bash is. Each piece of work there is a complete script run as a file (see
+    /// `windows_script_command`); no shell of ours is ever left reading from standard input.
     Windows(String),
 }
 
@@ -650,16 +805,19 @@ impl Session {
     ///
     /// The shell an earlier connection found is used. A computer not tried yet is asked for `exec /bin/sh` first,
     /// which every Unix computer answers; when that fails and what ssh printed says the computer runs Windows, the
-    /// Git Bash it has is looked for and the connection made again. Unix computers therefore pay nothing for this:
-    /// one connection, and no command of ours run in their shell.
-    fn connect(target: &Target, timeout: Duration) -> Result<Session, Error> {
+    /// Git Bash it has is looked for, and a Windows computer is never given a shell to talk to: it runs every piece
+    /// of work as a complete script instead (see `run_all`). Unix computers therefore pay nothing for this: one
+    /// connection, and no command of ours run in their shell.
+    fn connect(target: &Target, timeout: Duration) -> Result<Attached, Error> {
         let shell = shell_for(target);
-        let tried = shell.clone();
+        if let Shell::Windows(bash) = shell {
+            return Ok(Attached::Scripts(bash));
+        }
         let result = Self::start(target, &shell, timeout);
         // Only the first attempt on a computer is worth a second look, and only when it failed for the Windows
         // reason: a refused login or an unreachable host says nothing about the shell there.
-        let Err(error) = result else { return result };
-        if tried != Shell::Posix || error.kind != Kind::Remote {
+        let Err(error) = result else { return result.map(Attached::Session) };
+        if error.kind != Kind::Remote {
             return Err(error);
         }
         // What refused it: a Windows computer, and where its Git Bash is — or none, which is worth saying plainly.
@@ -676,12 +834,10 @@ impl Session {
             }
             Some(Answer::NotWindows) | None => return Err(error),
         };
-        let shell = Shell::Windows(windows_shell(&bash));
-        let result = Self::start(target, &shell, timeout);
-        if result.is_ok() {
-            remember_shell(target, shell);
-        }
-        result
+        // A Windows computer runs one complete script per piece of work (see `run_all`); the first refresh's script
+        // itself shows whether its Git Bash starts, so no extra connection is spent on a look.
+        remember_shell(target, Shell::Windows(bash.clone()));
+        Ok(Attached::Scripts(bash))
     }
 
     /// One attempt: starts ssh with `shell`, and waits until that shell is ready.
@@ -904,7 +1060,7 @@ fn pause_after(error: &Error) -> Option<Duration> {
 }
 
 impl Connection {
-    fn acquire(&self) -> Result<Session, Error> {
+    fn acquire(&self) -> Result<Attached, Error> {
         // Closed once the lock is let go.
         let mut stale = Vec::new();
         let mut state = self.state.lock().unwrap();
@@ -912,7 +1068,7 @@ impl Connection {
             // The one used last first: the others are left to go stale when fewer are needed.
             while let Some(mut session) = state.idle.pop() {
                 if session.is_fresh() {
-                    return Ok(session);
+                    return Ok(Attached::Session(session));
                 }
                 state.count -= 1;
                 stale.push(session);
@@ -929,15 +1085,25 @@ impl Connection {
                 let result = Session::connect(&self.target, Duration::from_secs(45));
                 state = self.state.lock().unwrap();
                 state.connecting = false;
-                match &result {
-                    Ok(_) => state.failure = None,
+                match result {
+                    Ok(Attached::Session(session)) => {
+                        state.failure = None;
+                        self.changed.notify_all();
+                        return Ok(Attached::Session(session));
+                    }
+                    Ok(Attached::Scripts(bash)) => {
+                        // No session is kept there: the slot stays counted until the script has run (see release_script).
+                        state.failure = None;
+                        self.changed.notify_all();
+                        return Ok(Attached::Scripts(bash));
+                    }
                     Err(error) => {
                         state.count -= 1;
                         state.failure = Some((error.clone(), Instant::now()));
+                        self.changed.notify_all();
+                        return Err(error);
                     }
                 }
-                self.changed.notify_all();
-                return result;
             }
             state = self.changed.wait(state).unwrap();
         }
@@ -953,12 +1119,58 @@ impl Connection {
         self.changed.notify_one();
     }
 
-    fn run(&self, request: &str) -> Result<Reply, Error> {
-        let mut session = self.acquire()?;
-        let reply = session.execute(request);
-        self.release(session);
-        reply
+    /// Lets go of the slot a Windows script held in the pool. `error`: the failure the script ended with, kept so the
+    /// next looks at this computer wait a little instead of knocking on its door again and again.
+    fn release_script(&self, error: Option<Error>) {
+        let mut state = self.state.lock().unwrap();
+        state.count -= 1;
+        if let Some(error) = error {
+            state.failure = Some((error, Instant::now()));
+        }
+        self.changed.notify_all();
     }
+
+    fn run(&self, command: &str, input: Option<&[u8]>, cancel: Option<&crate::git::CancelToken>) -> Result<Reply, Error> {
+        match self.acquire()? {
+            Attached::Session(mut session) => {
+                let reply = session.execute(&request(command, input));
+                self.release(session);
+                reply
+            }
+            Attached::Scripts(bash) => {
+                let reply = run_windows(&self.target, &bash, command, input, cancel);
+                // A cancelled command is not a failure of the computer: the next one goes ahead at once.
+                let failed = reply.as_ref().err().filter(|_| !cancel.is_some_and(crate::git::CancelToken::is_cancelled)).cloned();
+                self.release_script(failed);
+                reply
+            }
+        }
+    }
+
+    fn run_all(&self, commands: &[String], cancel: Option<&crate::git::CancelToken>) -> Result<Vec<Reply>, Error> {
+        let bash = match self.acquire()? {
+            Attached::Scripts(bash) => bash,
+            Attached::Session(session) => {
+                self.release(session);
+                return Err(Error { kind: Kind::Remote, target: self.target.clone(), detail: l("This computer does not run scripts.", "这台电脑不按脚本执行。").to_string() });
+            }
+        };
+        let mut script = String::from(PRELUDE);
+        for command in commands {
+            script.push_str(&request(command, None));
+        }
+        let result = execute_windows(&self.target, &bash, &script, cancel).and_then(|data| batch_replies(&self.target, &data, commands.len()));
+        let failed = result.as_ref().err().filter(|_| !cancel.is_some_and(crate::git::CancelToken::is_cancelled)).cloned();
+        self.release_script(failed);
+        result
+    }
+}
+
+/// What a computer was found to need: a shell that stays open (Unix), or a complete script per piece of work
+/// (Windows, where no shell of ours is ever left reading commands from a pipe).
+enum Attached {
+    Session(Session),
+    Scripts(String),
 }
 
 /// Runs `command` on the computer, in the shell of one of its connections. Blocks, after the writes asked before it.
@@ -966,7 +1178,7 @@ pub fn run(target: &Target, command: &str, input: Option<&[u8]>) -> Result<Reply
     if !WRITING.get() {
         wait_for_writes(target);
     }
-    connection(target).run(&request(command, input))
+    connection(target).run(command, input, None)
 }
 
 // MARK: Writes in order
@@ -1086,8 +1298,8 @@ fn repositories_found(at: &Location, said: &str) -> Vec<PathBuf> {
     found
 }
 
-/// `git <args>` in `directory` there, with `env` added to git's own. Blocks.
-pub fn git(target: &Target, directory: &str, args: &[String], env: &[(String, String)], input: Option<&[u8]>) -> Result<Reply, Error> {
+/// The shell line for `git <args>` in `directory` there, with `env` added to git's own, as `git` and a batch send it.
+pub fn git_line(directory: &str, args: &[String], env: &[(String, String)]) -> String {
     let mut line = format!("cd -- {} && ", quote(directory));
     let mut env: Vec<&(String, String)> = env.iter().collect();
     env.sort();
@@ -1101,7 +1313,15 @@ pub fn git(target: &Target, directory: &str, args: &[String], env: &[(String, St
         line.push(' ');
         line.push_str(&quote(arg));
     }
-    let reply = run(target, &line, input)?;
+    line
+}
+
+/// `git <args>` in `directory` there, with `env` added to git's own. Blocks.
+pub fn git(target: &Target, directory: &str, args: &[String], env: &[(String, String)], input: Option<&[u8]>, cancel: Option<&crate::git::CancelToken>) -> Result<Reply, Error> {
+    if !WRITING.get() {
+        wait_for_writes(target);
+    }
+    let reply = connection(target).run(&git_line(directory, args, env), input, cancel)?;
     if reply.status == 127 && reply.error_text().contains("git") {
         return Err(Error {
             kind: Kind::Remote,
@@ -1158,6 +1378,105 @@ pub(crate) mod tests {
             };
             Some((PathBuf::from("/bin/sh"), vec!["-c".to_string(), script.to_string()]))
         })));
+    }
+
+    // MARK: One script, many answers
+
+    #[test]
+    fn the_frames_of_a_script_come_back_in_order_and_apart() {
+        // Three answers, the way `run_all` asks for them: a status and two lengths each, then the bytes themselves.
+        let mut data = Vec::new();
+        let out0: &[u8] = b"one\n";
+        let out1: &[u8] = "\u{4e2d}\u{6587}".as_bytes();
+        let out2: &[u8] = b"";
+        let err0: &[u8] = b"";
+        let err1: &[u8] = b"bad\n";
+        let err2: &[u8] = b"no\n";
+        for (status, out, err) in [(0i32, out0, err0), (7, out1, err1), (3, out2, err2)] {
+            data.extend_from_slice(format!("\n@@DC {status} {} {}\n", out.len(), err.len()).as_bytes());
+            data.extend_from_slice(out);
+            data.extend_from_slice(err);
+        }
+        let replies = frames(&data);
+        assert_eq!(replies.len(), 3);
+        // Each keeps its own status, its own output and its own errors.
+        assert_eq!(replies[0].status, 0);
+        assert_eq!(replies[0].output_text(), "one\n");
+        assert_eq!(replies[0].error_text(), "");
+        assert_eq!(replies[1].status, 7);
+        assert_eq!(replies[1].output_text(), "\u{4e2d}\u{6587}");
+        assert_eq!(replies[1].error_text(), "bad");
+        assert_eq!(replies[2].status, 3);
+        assert!(replies[2].output.is_empty());
+        assert_eq!(replies[2].error_text(), "no");
+    }
+
+    #[test]
+    fn a_frame_that_never_finished_is_left_out_rather_than_guessed() {
+        // The last answer was cut off on the way: what arrived of it is not a reply, and the ones before it stand.
+        let mut data = b"\n@@DC 0 3 0\nabc".to_vec();
+        data.extend_from_slice(b"\n@@DC 0 10 0\nonly-fi");
+        let replies = frames(&data);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].output_text(), "abc");
+        // A header that says nothing usable is stepped over, so a later frame still comes through.
+        let mut odd = b"\n@@DC not a frame\n".to_vec();
+        odd.extend_from_slice(b"\n@@DC 0 2 0\nok");
+        let replies = frames(&odd);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].output_text(), "ok");
+    }
+
+    #[test]
+    fn a_frame_is_only_where_a_line_starts() {
+        // File contents may hold the same text; only a line of its own is a frame.
+        // The frame says its body is 18 bytes: `file says @@DC 0 0`. The rest of the line belongs to the file, and the
+        // line after it is where the next frame would start.
+        let data = b"\n@@DC 0 18 0\nfile says @@DC 0 0 0\n";
+        let replies = frames(data);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].output_text(), "file says @@DC 0 0");
+    }
+
+    #[test]
+    fn a_batch_answers_every_command_it_was_given_or_none() {
+        // The answers are matched to the commands by their number: one short and the whole batch is unusable, which
+        // is said plainly rather than by handing one command another command's answer.
+        let commands: Vec<String> = (0..3).map(|i| format!("echo {i}")).collect();
+        let mut data = String::new();
+        for i in 0..2 {
+            data.push_str(&format!("\n@@DC 0 2 0\n{i}\n"));
+        }
+        let replies = frames(data.as_bytes());
+        assert_eq!(replies.len(), 2);
+        assert_ne!(replies.len(), commands.len());
+        assert!(unexpected_reply().contains("lost"));
+        // The same check run_all applies to a whole script: the count must match the commands asked for.
+        let target = Target::parse("me@server").unwrap();
+        assert!(batch_replies(&target, data.as_bytes(), 3).is_err());
+        let one = b"\n@@DC 0 2 0\nhi";
+        assert_eq!(batch_replies(&target, one, 1).unwrap().len(), 1);
+        assert!(batch_replies(&target, one, 2).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_windows_command_starts_no_ssh() {
+        // A command cancelled before it begins must not start a connection (nor leave a temp folder behind).
+        let target = Target::parse("me@server").unwrap();
+        let token = crate::git::CancelToken::new();
+        token.cancel();
+        let error = execute_windows(&target, "C:\\Program Files\\Git\\bin\\bash.exe", "echo hi", Some(&token)).unwrap_err();
+        assert_eq!(error.kind, Kind::Network);
+        assert!(error.detail.contains("Cancelled") || error.detail.contains("已取消"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_windows_script_is_one_ssh_with_the_script_as_a_file() {
+        // The command a Windows computer runs is a bash script file, never `bash -s`, and a whole script is sent in
+        // one ssh: nothing is left reading commands from a pipe.
+        let cmd = windows_script_command("C:\\Program Files\\Git\\bin\\bash.exe", "/tmp/diffcode-9-1.sh");
+        assert!(!cmd.contains(" -s"));
+        assert!(cmd.contains("base64 -d > /tmp/diffcode-9-1.sh"));
     }
 
     #[test]
@@ -1308,9 +1627,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_shell_there_is_started_the_way_that_shell_wants_it() {
-        // A quoted path on its own is what `cmd.exe` takes, and `-s` is what reads the conversation from standard
-        // input. No `&` in front: that is PowerShell's way of calling one, and `cmd.exe` would not take it.
-        assert_eq!(windows_shell("C:\\Program Files\\Git\\bin\\bash.exe"), "\"C:\\Program Files\\Git\\bin\\bash.exe\" -s");
+        // A quoted path on its own is what `cmd.exe` takes. A complete script is run as a file, never `bash -s`
+        // (a Git Bash reading commands from stdin under sshd busy-waits between them). No `&` in front: that is
+        // PowerShell's way of calling one, and `cmd.exe` would not take it.
+        let command = windows_script_command("C:\\Program Files\\Git\\bin\\bash.exe", "/tmp/diffcode-1-1.sh");
+        assert!(command.starts_with("\"C:/Program Files/Git/bin/bash.exe\" -c \""), "{command}");
+        assert!(command.contains("base64 -d > /tmp/diffcode-1-1.sh && /bin/bash /tmp/diffcode-1-1.sh"), "{command}");
+        // The script is removed on every way out (normal end, or sshd signalling the shell when the connection goes).
+        assert!(command.contains("trap 'rm -f /tmp/diffcode-1-1.sh' EXIT"), "{command}");
+        assert!(!command.contains(" -s") && !command.contains("exec"), "{command}");
     }
 
     /// The subshell keeps a command's `exit` from ending the shell the whole conversation goes through.

@@ -19,7 +19,7 @@ use crate::core::history;
 use crate::core::history_edits::{self, StashEntry};
 use crate::core::lang::l;
 use crate::core::lf;
-use crate::core::remote::{self, ConflictBase, RepoOperation};
+use crate::core::remote::{ConflictBase, RepoOperation};
 use crate::core::watcher::FileWatcher;
 
 pub type ProjectId = u64;
@@ -354,6 +354,9 @@ pub struct Project {
     pub needs_refresh_when_visible: bool,
     /// The tree lists ignored files too (Show Ignored Files).
     pub shows_ignored: bool,
+    /// The ignored files a refresh fetched along with the status: the tree is built from them instead of asking the
+    /// computer again. Kept apart from the file listing, which a refresh need not ask for again to bring them.
+    fetched_ignored: Option<Vec<String>>,
 }
 
 impl Project {
@@ -464,6 +467,7 @@ impl Project {
             tree_stamp: None,
             tree_force_reload: false,
             shows_ignored: false,
+            fetched_ignored: None,
             tree_filter_generation: 0,
             needs_refresh_when_visible: false,
         }
@@ -716,16 +720,34 @@ impl Project {
         let url = self.url.clone();
         let known = self.git_directory.clone();
         let staging = self.uses_staging_area;
+        // The tree's files come along in the same look when the sidebar shows them and they are not in yet: a Windows
+        // computer is asked once for everything a refresh needs, rather than once per question.
+        let wanted = crate::core::refresh::Wanted {
+            staging,
+            files: !self.has_loaded || self.file_index.is_none() || self.tree_index.is_none() || self.tree_force_reload,
+            ignored: self.shows_ignored,
+        };
         self.jobs.spawn(
             move || {
+                // A turn among the repositories reading their status at once (#113), as a single status was.
                 let _turn = StatusTurn::take();
-                let directory = known.or_else(|| remote::git_directory(&url));
-                let status = git::status_with(&url, directory.as_deref(), staging);
-                let prepared = directory.as_deref().and_then(remote::prepared_message);
-                (directory, status, prepared)
+                crate::core::refresh::look(&url, known.as_deref(), wanted)
             },
-            |p: &mut Project, (directory, status, prepared): (Option<PathBuf>, git::Result<RepoStatus>, Option<String>)| {
+            |p: &mut Project, answers: crate::core::refresh::Answers| {
+                let (directory, status, prepared) = (answers.git_directory, answers.status, answers.prepared);
                 p.git_directory = directory;
+                // The files came along in the same look: the tree is built from them rather than asking again.
+                if let Some(list) = answers.files {
+                    let list = std::sync::Arc::new(list);
+                    p.file_index = Some(list.clone());
+                    p.file_index_stale = false;
+                    for waiter in std::mem::take(&mut p.file_index_waiters) {
+                        waiter(p, list.clone());
+                    }
+                }
+                if let Some(ignored) = answers.ignored {
+                    p.fetched_ignored = Some(ignored);
+                }
                 match status {
                     Ok(fresh) => {
                         // A merge that stopped for conflicts has its commit message ready; it goes in the box, as in the IDE.
@@ -1324,21 +1346,27 @@ impl Project {
         self.is_loading_tree = self.tree_index.is_none();
         self.tree_running = true;
         let first = self.tree_index.is_none();
+        let fetched_ignored = self.fetched_ignored.take();
         if current {
             let list = std::sync::Arc::new(self.tree_index.as_ref().map(|i| i.listed_paths()).unwrap_or_default());
-            self.build_tree(list, first);
+            self.build_tree(list, fetched_ignored, first);
         } else {
-            self.with_files(move |p, list| p.build_tree(list, first));
+            self.with_files(move |p, list| p.build_tree(list, fetched_ignored, first));
         }
     }
 
-    /// Lists the ignored files if they show, and builds the tree again unless it already is of these listings.
-    fn build_tree(&mut self, list: std::sync::Arc<Vec<String>>, first: bool) {
+    /// Lists the ignored files if they show (unless `fetched` already brought them), and builds the tree again unless it
+    /// already is of these listings.
+    fn build_tree(&mut self, list: std::sync::Arc<Vec<String>>, fetched: Option<Vec<String>>, first: bool) {
         let shows_ignored = self.shows_ignored;
         let url = self.url.clone();
         self.jobs.spawn(
             move || {
-                let ignored = if shows_ignored { git::list_ignored(&url) } else { Vec::new() };
+                let ignored = match (shows_ignored, fetched) {
+                    (false, _) => Vec::new(),
+                    (true, Some(ignored)) => ignored,
+                    (true, None) => git::list_ignored(&url),
+                };
                 (list, ignored)
             },
             move |p: &mut Project, (list, ignored): (std::sync::Arc<Vec<String>>, Vec<String>)| {

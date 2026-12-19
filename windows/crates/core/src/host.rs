@@ -35,8 +35,7 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
         }
         return std::fs::read(path).ok();
     };
-    let p = quote(&at.path);
-    let reply = ssh::run(&at.target, &format!("[ -f {p} ] || exit 3; cat -- {p}"), None).ok()?;
+    let reply = ssh::run(&at.target, &read_script(&at.path), None).ok()?;
     (reply.status == 0).then_some(reply.output)
 }
 
@@ -267,6 +266,17 @@ impl Survey {
 /// The most files one survey looks at.
 pub const SURVEY_LIMIT: usize = 1000;
 
+/// What one file of a survey prints, the file named in "f": the path, then its three numbers, each ended by a NUL, so
+/// that a path with a space in it still reads back as one path. A file that is missing, a link or a folder prints
+/// "- - -".
+const SURVEY_ONE: &str = r#"  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    s=$(wc -c <"$f" | tr -d ' '); n=-
+    if [ "$s" -eq 0 ]; then n=0
+    elif [ "$s" -le 524288 ] && [ "$(head -c 8000 "$f" | tr -d '\000' | wc -c | tr -d ' ')" = "$(head -c 8000 "$f" | wc -c | tr -d ' ')" ]; then n=$(awk 'END { print NR }' "$f"); fi
+    printf '%s\0%s %s %s\0' "$f" "$s" "$($__dc_m "$f" 2>/dev/null || echo 0)" "$n"
+  else printf '%s\0- - -\0' "$f"; fi
+"#;
+
 /// Size, time and line count of regular files in a folder on another computer, in one command. Missing files, links
 /// and folders are left out; nothing for a folder on this computer.
 pub fn survey(root: &Path, paths: &[String]) -> HashMap<String, Survey> {
@@ -276,34 +286,50 @@ pub fn survey(root: &Path, paths: &[String]) -> HashMap<String, Survey> {
     }
     let picked = &paths[..paths.len().min(SURVEY_LIMIT)];
     let words: Vec<String> = picked.iter().map(|p| quote(p)).collect();
-    let script = format!(
-        "cd -- {} 2>/dev/null || exit 3\nset -- {}\n{}",
-        quote(&at.path),
-        words.join(" "),
-        r#"for f do
-  if [ -f "$f" ] && [ ! -L "$f" ]; then
-    s=$(wc -c <"$f" | tr -d ' '); n=-
-    if [ "$s" -eq 0 ]; then n=0
-    elif [ "$s" -le 524288 ] && [ "$(head -c 8000 "$f" | tr -d '\000' | wc -c | tr -d ' ')" = "$(head -c 8000 "$f" | wc -c | tr -d ' ')" ]; then n=$(awk 'END { print NR }' "$f"); fi
-    printf '%s %s %s\n' "$s" "$($__dc_m "$f" 2>/dev/null || echo 0)" "$n"
-  else echo '- - -'; fi
-done"#
-    );
+    let script =
+        format!("cd -- {} 2>/dev/null || exit 3\nset -- {}\nfor f do\n{SURVEY_ONE}done", quote(&at.path), words.join(" "));
     let Some(reply) = ssh::run(&at.target, &script, None).ok().filter(|r| r.status == 0) else { return HashMap::new() };
-    let text = reply.output_text();
+    survey_from(&reply.output)
+}
+
+/// The command that reads the bytes of the file at this path there, as `read` asks for them.
+pub fn read_script(path: &str) -> String {
+    let p = quote(path);
+    format!("[ -f {p} ] || exit 3; cat -- {p}")
+}
+
+/// What a survey printed, by path.
+pub fn survey_from(data: &[u8]) -> HashMap<String, Survey> {
     let mut result = HashMap::new();
-    for (path, line) in picked.iter().zip(text.split('\n')) {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 3 {
+    let fields: Vec<&[u8]> = data.split(|b| *b == 0).collect();
+    let mut i = 0;
+    while i + 1 < fields.len() {
+        let (path, numbers) = (fields[i], String::from_utf8_lossy(fields[i + 1]));
+        i += 2;
+        let numbers: Vec<&str> = numbers.split(' ').collect();
+        if numbers.len() != 3 {
             continue;
         }
-        let Ok(size) = fields[0].parse::<u64>() else { continue };
+        let Ok(size) = numbers[0].parse::<u64>() else { continue };
         result.insert(
-            path.clone(),
-            Survey { size, modified: fields[1].parse().unwrap_or(0.0), lines: fields[2].parse().ok() },
+            String::from_utf8_lossy(path).into_owned(),
+            Survey { size, modified: numbers[1].parse().unwrap_or(0.0), lines: numbers[2].parse().ok() },
         );
     }
     result
+}
+
+/// The survey of a repository's changed files there, in one command, reading their names out of the list a refresh
+/// wrote to `$__dc_d/names` before it (see `refresh`): each entry there is two status characters, a space and a
+/// NUL-terminated name, so the name is what follows those three. A name with a space or a newline in it reads back
+/// whole, since the reading is NUL by NUL. A refresh sends this in the same script as the list, so it never has to
+/// read the status here first to know what changed.
+pub fn survey_changed_script(root: &Path) -> Option<String> {
+    let at = ssh::location(root)?;
+    Some(format!(
+        "cd -- {} 2>/dev/null || exit 3\nset --\nwhile IFS= read -r -d '' e; do set -- \"$@\" \"${{e#???}}\"; [ $# -ge {SURVEY_LIMIT} ] && break; done <\"$__dc_d/names\"\nfor f do\n{SURVEY_ONE}done",
+        quote(&at.path)
+    ))
 }
 
 // MARK: Stamps of files on other computers

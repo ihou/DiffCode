@@ -58,3 +58,46 @@ fn a_workspace_there_offers_the_repositories_inside_it() {
         assert_eq!(reply.status, 0, "{repository:?}: {}", reply.error_text());
     }
 }
+
+
+/// One batch on a Windows computer: every command answers with its own status and its own output, in order, with
+/// stdout and stderr kept apart, and the batch ends with the connection closed (nothing left running there).
+#[test]
+fn a_batch_there_answers_each_command_in_one_script() {
+    let Some(target) = target() else { return };
+    // The first call learns where Git Bash is; the batch runs in one ssh from there on.
+    let _ = ssh::run(&target, "echo ready", None).expect("the computer answers");
+    let commands: Vec<String> = vec![
+        "echo A".into(),
+        "echo 中文".into(),
+        "echo ERR >&2".into(),
+        "exit 7".into(),
+        "printf 'it\\'s quoted' ".into(),
+    ];
+    let replies = ssh::run_all(&target, &commands, None).expect("the batch answers");
+    assert_eq!(replies.len(), commands.len());
+    assert_eq!((replies[0].status, replies[0].output_text().trim()), (0, "A"));
+    assert_eq!((replies[1].status, replies[1].output_text().trim()), (0, "中文"));
+    assert_eq!((replies[2].status, replies[2].error_text().trim()), (0, "ERR"));
+    assert_eq!(replies[3].status, 7);
+    assert_eq!(replies[4].output_text(), "it's quoted");
+    // The batch ended normally: the next command runs on a fresh connection.
+    assert_eq!(ssh::run(&target, "echo again", None).unwrap().output_text().trim(), "again");
+}
+
+/// A refresh-sized batch (30+ commands) completes in one script, in order, and leaves nothing of its own behind.
+#[test]
+fn a_long_batch_there_runs_in_order() {
+    let Some(target) = target() else { return };
+    let _ = ssh::run(&target, "echo ready", None).expect("the computer answers");
+    let commands: Vec<String> = (0..40).map(|i| format!("echo LINE_{i}")).collect();
+    let replies = ssh::run_all(&target, &commands, None).expect("the long batch answers");
+    assert_eq!(replies.len(), commands.len());
+    for (i, reply) in replies.iter().enumerate() {
+        assert_eq!(reply.status, 0, "command {i}: {}", reply.error_text());
+        assert_eq!(reply.output_text().trim(), format!("LINE_{i}"));
+        assert!(reply.error.is_empty(), "command {i} wrote to stderr");
+    }
+    // Nothing of the batch is left running there: the next command runs at once.
+    assert_eq!(ssh::run(&target, "echo done", None).unwrap().output_text().trim(), "done");
+}

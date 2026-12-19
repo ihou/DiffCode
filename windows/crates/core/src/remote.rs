@@ -53,7 +53,7 @@ pub fn git_directory(dir: &Path) -> Option<PathBuf> {
     if p.is_empty() { None } else { Some(git::path_from_git(dir, p)) }
 }
 
-const OPERATION_MARKERS: [&str; 5] = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+pub(crate) const OPERATION_MARKERS: [&str; 5] = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
 
 /// What git is in the middle of, from the marker files it keeps in its directory. On another computer (#13) one
 /// command looks for every marker.
@@ -61,18 +61,28 @@ pub fn operation(git_directory: &Path) -> Option<RepoOperation> {
     let Some(at) = crate::ssh::location(git_directory) else {
         return operation_from(|name| git_directory.join(name).exists());
     };
-    let script = format!(
-        "cd -- {} || exit 3; for n in {}; do [ -e \"$n\" ] && echo \"$n\"; done; exit 0",
-        crate::ssh::quote(&at.path),
-        OPERATION_MARKERS.join(" ")
-    );
+    let script = format!("cd -- {} || exit 3\n{}", crate::ssh::quote(&at.path), operation_script());
     let reply = crate::ssh::run(&at.target, &script, None).ok().filter(|r| r.status == 0)?;
-    let text = reply.output_text();
+    operation_from_text(&reply.output_text())
+}
+
+/// The markers a script found, read as operation reads them: one name a line.
+pub(crate) fn operation_from_text(text: &str) -> Option<RepoOperation> {
     let found: Vec<&str> = text.lines().collect();
     operation_from(|name| found.contains(&name))
 }
 
-fn operation_from(exists: impl Fn(&str) -> bool) -> Option<RepoOperation> {
+/// The script that looks for every marker of an operation, in the directory it runs in.
+pub fn operation_script() -> String {
+    format!("for n in {}; do [ -e \"$n\" ] && echo \"$n\"; done; exit 0", OPERATION_MARKERS.join(" "))
+}
+
+/// The script that prints the message git prepared there (MERGE_MSG), failing when there is none.
+pub fn prepared_script(git_directory: &str) -> String {
+    format!("cat -- {} 2>/dev/null || exit 3", crate::ssh::quote(&format!("{git_directory}/MERGE_MSG")))
+}
+
+pub(crate) fn operation_from(exists: impl Fn(&str) -> bool) -> Option<RepoOperation> {
     if exists("rebase-merge") || exists("rebase-apply") {
         return Some(RepoOperation::Rebase);
     }
@@ -91,6 +101,11 @@ fn operation_from(exists: impl Fn(&str) -> bool) -> Option<RepoOperation> {
 /// The message git prepared for the commit that finishes a merge (`MERGE_MSG`), without its comment lines.
 pub fn prepared_message(git_directory: &Path) -> Option<String> {
     let text = String::from_utf8(crate::host::read(&git_directory.join("MERGE_MSG"))?).ok()?;
+    prepared_from(&text)
+}
+
+/// The message git prepared, from the text of its `MERGE_MSG`: without its comment lines.
+pub(crate) fn prepared_from(text: &str) -> Option<String> {
     let kept: Vec<&str> = text.split('\n').filter(|l| !l.starts_with('#')).collect();
     let message = kept.join("\n").trim().to_string();
     if message.is_empty() { None } else { Some(message) }

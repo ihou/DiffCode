@@ -273,6 +273,64 @@ fn base_environment() -> &'static Vec<(String, String)> {
 }
 
 const BASE_ARGS: &[&str] = &["--no-pager", "-c", "core.quotepath=false", "-c", "color.ui=false"];
+/// What `status_with` asks git for: the same line is what a refresh sends with the rest of its work.
+const STATUS_ARGS: &[&str] = &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"];
+
+/// The shell line that runs `git <args>` in a repository on another computer, exactly as `Cmd::run_remote` does, so
+/// that a command sent in a batch of its own gives the same answer as one sent alone.
+pub fn remote_line(dir: &Path, args: &[String]) -> String {
+    let at = ssh::location(dir).expect("a repository on another computer");
+    let mut all: Vec<String> = BASE_ARGS.iter().map(|a| a.to_string()).collect();
+    all.extend(args.iter().cloned());
+    ssh::git_line(&at.path, &all, &[])
+}
+
+/// The shell line that names a repository's git directory there, for a script that needs it.
+pub fn git_directory_line(dir: &Path) -> String {
+    remote_line(dir, &args(&["rev-parse", "--absolute-git-dir"]))
+}
+
+/// The shell line that names a repository's changed files there, two status characters and a space before each
+/// NUL-terminated name: what a survey reads its files from (see `host::survey_changed_script`).
+pub fn changed_list_line(dir: &Path) -> String {
+    remote_line(dir, &args(&["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]))
+}
+
+/// The shell line that asks what changed there, as `status_with` does: the same arguments, so the same answer.
+pub fn status_line(dir: &Path) -> String {
+    remote_line(dir, &args(STATUS_ARGS))
+}
+
+/// `args` as the owned strings `remote_line` takes.
+pub fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|a| a.to_string()).collect()
+}
+
+/// The one command a refresh asks for the changed files' counts, as a shell line: git's choice of base (HEAD, or the
+/// empty tree before the first commit) is made there, so the line is the same whether or not there is a commit yet, and
+/// a refresh can ask for it before it knows.
+pub fn numstat_line(dir: &Path) -> String {
+    let head = args(&["diff", "--numstat", "-z", "-M", "HEAD"]);
+    let empty = args(&["diff", "--numstat", "-z", "-M", EMPTY_TREE]);
+    format!(
+        "if {} >/dev/null 2>&1\nthen {}\nelse {}\nfi",
+        remote_line(dir, &args(&["rev-parse", "--verify", "--quiet", "HEAD"])),
+        remote_line(dir, &head),
+        remote_line(dir, &empty)
+    )
+}
+
+
+/// The error `Cmd::run_remote` makes of a reply whose status it does not accept: git's words, and its stdout too when
+/// that is where it said what went wrong (a merge's CONFLICT lines).
+pub fn remote_failure(reply: &ssh::Reply) -> Error {
+    let mut msg = reply.error_text();
+    let head = String::from_utf8_lossy(&reply.output[..reply.output.len().min(4096)]).trim().to_string();
+    if !head.is_empty() && (head.contains("CONFLICT") || msg.is_empty()) {
+        msg = if msg.is_empty() { head } else { format!("{head}\n{msg}") };
+    }
+    Error::Failed { status: reply.status, message: msg }
+}
 
 /// Sets the proxy git on this computer uses (Settings → Network proxy, #66).
 pub use crate::proxy::set_proxy;
@@ -305,14 +363,14 @@ impl CancelToken {
         self.0.cancelled.load(Ordering::SeqCst)
     }
 
-    fn attach(&self, pid: u32) {
+    pub(crate) fn attach(&self, pid: u32) {
         *self.0.pid.lock().unwrap() = Some(pid);
         if self.is_cancelled() {
             terminate(pid);
         }
     }
 
-    fn detach(&self) {
+    pub(crate) fn detach(&self) {
         *self.0.pid.lock().unwrap() = None;
     }
 }
@@ -528,19 +586,14 @@ impl Cmd {
         }
         let args: Vec<String> = BASE_ARGS.iter().map(|a| a.to_string()).chain(self.args.iter().cloned()).collect();
         let reply =
-            ssh::git(&at.target, &at.path, &args, &self.env, self.stdin.as_deref()).map_err(|e| Error::Spawn(e.message()))?;
+            ssh::git(&at.target, &at.path, &args, &self.env, self.stdin.as_deref(), self.cancel.as_ref()).map_err(|e| Error::Spawn(e.message()))?;
         if cancelled(&self.cancel) {
             return Err(Error::Cancelled);
         }
         if self.ok.contains(&reply.status) {
             return Ok(reply.output);
         }
-        let mut msg = reply.error_text();
-        let head = String::from_utf8_lossy(&reply.output[..reply.output.len().min(4096)]).trim().to_string();
-        if !head.is_empty() && (head.contains("CONFLICT") || msg.is_empty()) {
-            msg = if msg.is_empty() { head } else { format!("{head}\n{msg}") };
-        }
-        Err(Error::Failed { status: reply.status, message: msg })
+        Err(remote_failure(&reply))
     }
 
     pub fn run_string(self) -> Result<String> {
@@ -1071,7 +1124,7 @@ pub fn status(dir: &Path, git_directory: Option<&Path>) -> Result<RepoStatus> {
 
 /// `staging`: also split the changes into staged and unstaged ones, for the staging-area mode (#35).
 pub fn status_with(dir: &Path, git_directory: Option<&Path>, staging: bool) -> Result<RepoStatus> {
-    let data = run(dir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])?;
+    let data = run(dir, STATUS_ARGS.iter().copied())?;
     let mut status = parse_status(&data);
     if let Some(gd) = git_directory {
         status.operation = remote::operation(gd);
@@ -1140,6 +1193,12 @@ fn apply_staging_numstat(status: &mut RepoStatus, dir: &Path) {
     // Without HEAD, `--cached` compares with nothing, as the first commit will.
     let staged = run(dir, ["diff", "--cached", "--numstat", "-z", "-M"]).map(|d| parse_numstat(&d)).unwrap_or_default();
     let unstaged = run(dir, ["diff", "--numstat", "-z"]).map(|d| parse_numstat(&d)).unwrap_or_default();
+    fill_staging(status, &staged, &unstaged);
+}
+
+/// Fills the counts of the staging-area mode's two lists from the two `--numstat` answers: shared by the ordinary
+/// status and a refresh that asked for both listings in one script.
+pub fn fill_staging(status: &mut RepoStatus, staged: &HashMap<String, (usize, usize)>, unstaged: &HashMap<String, (usize, usize)>) {
     for change in status.staged.iter_mut() {
         if let Some(&(a, d)) = staged.get(&change.path) {
             change.additions = Some(a);
@@ -1284,6 +1343,18 @@ fn apply_numstat(status: &mut RepoStatus, dir: &Path) {
         survey = host::survey(dir, &paths);
         host::remember(&survey, dir);
     }
+    fill_numstat(status, &stats, &survey, dir);
+}
+
+/// The counts of a status, from what `git diff --numstat` said and (on another computer) what the survey of the changed
+/// files found. A refresh that asked for both in one script fills them in from its answers here.
+pub fn fill_numstat(
+    status: &mut RepoStatus,
+    stats: &HashMap<String, (usize, usize)>,
+    survey: &HashMap<String, host::Survey>,
+    dir: &Path,
+) {
+    let remote = ssh::is_remote(dir);
     for change in status.changes.iter_mut() {
         if let Some(&(a, d)) = stats.get(&change.path) {
             change.additions = Some(a);
@@ -1675,9 +1746,23 @@ pub fn list_files(dir: &Path) -> Vec<String> {
         return Vec::new();
     };
     let deleted = run(dir, ["diff", "--cached", "--name-only", "--diff-filter=D", "-M", "-z"]).unwrap_or_default();
+    parse_files(&[data, deleted].concat())
+}
+
+/// The one command `list_files` asks, as one shell line: both listings, one after the other, their NUL-separated names
+/// running together (see `parse_files`). A refresh sends it with the rest of its commands, in the same ssh.
+pub fn list_files_line(dir: &Path) -> String {
+    let listed = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+    let deleted = ["diff", "--cached", "--name-only", "--diff-filter=D", "-M", "-z"];
+    format!("{}; {}", remote_line(dir, &args(&listed)), remote_line(dir, &args(&deleted)))
+}
+
+/// The files `list_files` lists, from the listings it asks for: a NUL-separated name each, the second listing's names
+/// adding the deletions the index no longer holds.
+pub fn parse_files(data: &[u8]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut files = Vec::new();
-    for token in data.split(|&b| b == 0).chain(deleted.split(|&b| b == 0)).filter(|t| !t.is_empty()) {
+    for token in data.split(|&b| b == 0).filter(|t| !t.is_empty()) {
         let path = String::from_utf8_lossy(token).into_owned();
         if seen.insert(path.clone()) {
             files.push(path);
@@ -1686,12 +1771,25 @@ pub fn list_files(dir: &Path) -> Vec<String> {
     files
 }
 
+
 /// What `.gitignore` and the other exclude files leave out, relative to the repository root. A folder an ignore pattern
 /// matches is listed once, with a trailing slash, rather than file by file: `node_modules/` costs one line.
 /// (`ls-files --ignored --directory` would miss an ignored file inside an untracked folder; `status` does not.)
 pub fn list_ignored(dir: &Path) -> Vec<String> {
-    let args = ["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"];
-    let Ok(data) = run(dir, args) else { return Vec::new() };
+    let Ok(data) = run(dir, IGNORED_ARGS.iter().copied()) else { return Vec::new() };
+    parse_ignored(&data)
+}
+
+const IGNORED_ARGS: [&str; 7] =
+    ["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"];
+
+/// The one command `list_ignored` asks, as a shell line, for a refresh that sends it with the rest of its work.
+pub fn list_ignored_line(dir: &Path) -> String {
+    remote_line(dir, &args(&IGNORED_ARGS))
+}
+
+/// What `list_ignored` lists: the names of the ignored entries, each after its `!! ` marker and ended by a NUL.
+pub fn parse_ignored(data: &[u8]) -> Vec<String> {
     data.split(|&b| b == 0).filter_map(|t| t.strip_prefix(b"!! ")).map(|t| String::from_utf8_lossy(t).into_owned()).collect()
 }
 
@@ -1857,6 +1955,30 @@ mod tests {
         assert_eq!(PosixGit::quoted("\u{4e2d}\u{6587} it's"), "\"\u{4e2d}\u{6587} it's\"");
     }
 
+
+    /// The lines a refresh sends must be the very lines the calls they stand for send, or the answers would not be
+    /// checked against the lines `Cmd::run_remote` builds (see `ssh::run_all`).
+    #[test]
+    fn a_batch_line_is_the_line_its_own_call_sends() {
+        use super::{args, list_files_line, numstat_line, remote_line, status_line, STATUS_ARGS};
+        let at = crate::ssh::Location { target: crate::ssh::Target::parse("me@server").unwrap(), path: "/srv/app".into() };
+        // A status is asked for with the same arguments `status_with` uses.
+        let dir = at.to_path();
+        assert_eq!(status_line(&dir), remote_line(&dir, &args(STATUS_ARGS)));
+        assert!(status_line(&dir).contains("'status' '--porcelain=v2' '--branch' '-z' '--untracked-files=all'"));
+        // The listing the tree is built from: both commands, one after the other.
+        let files = list_files_line(&dir);
+        assert!(files.contains("'ls-files' '-z' '--cached' '--others' '--exclude-standard'"), "{files}");
+        assert!(files.contains("'diff' '--cached' '--name-only' '--diff-filter=D' '-M' '-z'"), "{files}");
+        // The counts pick HEAD there, so the line is the same whether or not the repository has a commit yet.
+        let counts = numstat_line(&dir);
+        assert!(counts.contains("'rev-parse' '--verify' '--quiet' 'HEAD'"), "{counts}");
+        assert!(counts.contains(&format!("'diff' '--numstat' '-z' '-M' '{EMPTY_TREE}'")), "{counts}");
+        // The changed-file names the survey reads use the same untracked scope as the status: a new folder's files
+        // must be listed, not only the folder.
+        let names = super::changed_list_line(&dir);
+        assert!(names.contains("'--untracked-files=all'"), "{names}");
+    }
     /// main: Initial import, Add billing, Fix crash; feature (checked out) forked after the first with Add login,
     /// Polish login (#37).
     fn forked() -> tempfile::TempDir {

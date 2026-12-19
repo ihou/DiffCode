@@ -10,6 +10,7 @@ pub mod proxy;
 pub mod wsl;
 pub mod ssh;
 pub mod host;
+pub mod refresh;
 pub mod remote;
 pub mod remote_config;
 pub mod syntax;
