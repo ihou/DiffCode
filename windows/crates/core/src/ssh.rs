@@ -37,13 +37,16 @@ fn is_name(text: &str) -> bool {
         && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 impl Target {
     /// None for anything ssh would not take as a destination.
     pub fn parse(text: &str) -> Option<Target> {
-        let mut rest = text.trim();
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("ssh://") {
-            rest = &rest[6..];
-        }
+        let text = text.trim();
+        let rest = strip_prefix_ignore_ascii_case(text, "ssh://").unwrap_or(text);
         let rest = rest.trim_end_matches('/');
         let (user, rest) = match rest.rfind('@') {
             Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
@@ -121,11 +124,11 @@ impl Location {
 /// The folder on another computer `path` stands for, if it is one.
 pub fn location(path: &Path) -> Option<Location> {
     let text = path.to_string_lossy();
-    if text.len() < 6 || !text[..4].eq_ignore_ascii_case("ssh:") {
+    if text.len() < 6 {
         return None;
     }
     // `ssh://`, or `ssh:\` after Windows' path code tidied it.
-    let rest = text[4..].trim_start_matches(['/', '\\']);
+    let rest = strip_prefix_ignore_ascii_case(&text, "ssh:")?.trim_start_matches(['/', '\\']);
     let split = rest.find(['/', '\\']).unwrap_or(rest.len());
     let target = Target::parse(&rest[..split])?;
     let mut inside = rest[split..].replace('\\', "/");
@@ -203,8 +206,7 @@ pub struct Typed {
 impl Typed {
     pub fn parse(text: &str) -> Option<Typed> {
         let line = text.trim();
-        let (host_part, mut path_part) = if line.len() >= 6 && line[..6].eq_ignore_ascii_case("ssh://") {
-            let rest = &line[6..];
+        let (host_part, mut path_part) = if let Some(rest) = strip_prefix_ignore_ascii_case(line, "ssh://") {
             let slash = rest.find('/').unwrap_or(rest.len());
             let mut path = rest[slash..].to_string();
             // `ssh://server/~/app` names a folder in the home folder, `ssh://pc/D:/code` one on a Windows drive.
@@ -1316,6 +1318,16 @@ pub(crate) mod tests {
             assert_eq!(Target::parse(bad), None, "{bad}");
         }
         assert_eq!(t(Some("me"), "server", Some(2222)).arguments(), ["-p", "2222", "me@server"]);
+    }
+
+    #[test]
+    fn ssh_prefix_checks_respect_utf8_boundaries() {
+        assert_eq!(location(Path::new(r"F:\项目\示例\demo+1")), None);
+        assert_eq!(location(Path::new("/目录/项目")), None);
+        assert_eq!(Target::parse("host-中文"), None);
+        assert_eq!(Typed::parse("host:项目").unwrap().path, "项目");
+        assert_eq!(location(Path::new("SSH://host/项目")).unwrap().path, "/项目");
+        assert_eq!(Typed::parse("SsH://host/项目").unwrap().path, "/项目");
     }
 
     #[test]
