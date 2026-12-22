@@ -124,7 +124,7 @@ extension AppStore {
     private func scriptsRequest(of project: Project) -> DialogRequest {
         let owner = scriptsOwner(of: project)
         let name = URL(projectKey: owner).lastPathComponent
-        let reopen: () -> Void = { [weak self, weak project] in
+        let reopen: @MainActor @Sendable () -> Void = { [weak self, weak project] in
             if let self, let project { self.editScripts(of: project) }
         }
         var request = DialogRequest(style: .info, symbol: "play.rectangle", title: L("Scripts of “\(name)”", "“\(name)”的脚本"),

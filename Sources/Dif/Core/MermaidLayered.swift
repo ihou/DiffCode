@@ -1668,7 +1668,10 @@ extension Mermaid {
                 layer.count < 2 || (1..<layer.count).allSatisfy { balanced[layer[$0]] - balanced[layer[$0 - 1]] >= gap[layer[$0 - 1]] - 0.01 }
             }
             if feasible { return balanced }
-            return (0..<total).map { (results[0][$0] + results[1][$0] + results[2][$0] + results[3][$0]) / 4 }
+            return (0..<total).map { v -> CGFloat in
+                let sum = results[0][v] + results[1][v] + results[2][v]
+                return (sum + results[3][v]) / 4
+            }
         }
     }
 }
