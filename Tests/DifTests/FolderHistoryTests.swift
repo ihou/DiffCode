@@ -82,6 +82,21 @@ final class FolderHistoryTests: XCTestCase {
         XCTAssertEqual(again.count, 3)
     }
 
+    func testHistoryTreatsBracketedPathsLiterally() async throws {
+        try write("app/[id]/page.tsx", "dynamic route\n")
+        try commit("Add dynamic route", date: "2026-06-01T10:00:00")
+        try write("app/i/page.tsx", "static route\n")
+        try write("app/d", "sibling file\n")
+        try commit("Add static route", date: "2026-07-01T10:00:00")
+
+        let folder = try await Git.folderHistory("app/[id]", in: root, skip: 0, limit: 10)
+        let file = try await Git.fileHistory("app/[id]/page.tsx", in: root, skip: 0, limit: 10)
+        let search = try await Git.fileHistory("app/[id]/page.tsx", in: root, skip: 0, limit: 10, query: "route")
+        XCTAssertEqual(folder.map(\.subject), ["Add dynamic route"])
+        XCTAssertEqual(file.commits.map(\.subject), ["Add dynamic route"])
+        XCTAssertEqual(search.commits.map(\.subject), ["Add dynamic route"])
+    }
+
     func testAFolderFilterHoldsWhatIsUnderItAndWhatMovedInOrOut() {
         let filter = HistoryFilter(path: "Sources", isFolder: true)
         XCTAssertEqual(filter.label, "Sources/")

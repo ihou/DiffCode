@@ -178,14 +178,15 @@ extension Git {
     static func fileHistory(_ path: String, in dir: URL, skip: Int, limit: Int, query: String = "",
                             scope: [String] = []) async throws -> (commits: [Commit], paths: [String: String]) {
         let search = grepArguments(query)
-        var args = ["log", "--format=%x1e" + logFields, "--decorate=full", "--follow", "--name-only", "-z"]
+        var args = ["--literal-pathspecs", "log", "--format=%x1e" + logFields, "--decorate=full", "--follow", "--name-only", "-z"]
         if search.isEmpty { args += ["--skip=\(skip)", "--max-count=\(limit)"] }
         let history = parseFileHistory(try await run(args + scope + ["--", path], in: dir, okStatuses: [0, 128]))
         guard !search.isEmpty else { return history }
         // `--follow` loses the file at a rename when `--grep` hides the commit that renamed it. So the whole history
         // is read, and git says which of its commits match, looking under every name the file had.
         let names = Set(history.paths.values).union([path]).sorted()
-        let out = try await runString(["log", "--format=%H"] + search + scope + ["--"] + names, in: dir, okStatuses: [0, 128])
+        let argsForSearch = ["--literal-pathspecs", "log", "--format=%H"] + search + scope + ["--"] + names
+        let out = try await runString(argsForSearch, in: dir, okStatuses: [0, 128])
         let matching = Set(out.split(separator: "\n").map(String.init))
         let commits = history.commits.filter { matching.contains($0.hash) }
         return (Array(commits.dropFirst(skip).prefix(limit)), history.paths)
@@ -196,8 +197,9 @@ extension Git {
     /// - Parameter scope: where the history starts: nothing for HEAD, `--all`, or a revision.
     static func folderHistory(_ path: String, in dir: URL, skip: Int, limit: Int, query: String = "",
                               scope: [String] = []) async throws -> [Commit] {
-        let args = ["log", "--format=\(logFormat)", "--decorate=full", "--skip=\(skip)", "--max-count=\(limit)"]
-            + grepArguments(query) + scope + ["--", path]
+        let args =
+            ["--literal-pathspecs", "log", "--format=\(logFormat)", "--decorate=full"]
+            + ["--skip=\(skip)", "--max-count=\(limit)"] + grepArguments(query) + scope + ["--", path]
         return parseLog(try await run(args, in: dir, okStatuses: [0, 128]))
     }
 
