@@ -1,6 +1,6 @@
 //! What a launch asks for (#27): the usual window, or a folder's repositories in a window of their own.
 
-use crate::core::git;
+use crate::core::git::{self, FolderSelection};
 use std::path::{Component, Path, PathBuf};
 
 /// What a launch opens.
@@ -51,41 +51,35 @@ pub fn decide(args: &[String], cwd: Option<&Path>, home: Option<&Path>, inside: 
 pub struct SingleRepository {
     /// The folder asked for.
     pub folder: PathBuf,
-    /// The repositories adding the folder would list: the one it is in, or those inside it.
-    pub roots: Vec<PathBuf>,
-    /// The folder is in the first of them (or is it), rather than holding them.
-    pub in_repository: bool,
+    pub selection: FolderSelection,
 }
 
 impl SingleRepository {
-    /// The folder's repositories: the one it is in, or those in it, `depth` levels down; `None` when there are none.
     pub fn find(folder: PathBuf, depth: usize) -> Option<SingleRepository> {
-        // A folder inside a repository that holds repositories of its own stands for those (#111).
-        let (roots, in_repository) = match git::chosen_repository(&folder, depth) {
-            Some(root) => (vec![root], true),
-            None => {
-                // Inside a repository, only the repositories of their own: its linked work trees belong to it.
-                let inside = git::repository_root(&folder).is_some();
-                let mut roots = git::nested_repositories(&folder, depth);
-                roots.retain(|r| !inside || git::is_independent_repository(r));
-                (roots, false)
-            }
-        };
-        (!roots.is_empty()).then_some(SingleRepository { folder, roots, in_repository })
+        let selection = git::select_folder(&folder, depth);
+        let single = SingleRepository { folder, selection };
+        (!single.roots().is_empty()).then_some(single)
+    }
+
+    fn roots(&self) -> &[PathBuf] {
+        match &self.selection {
+            FolderSelection::Repository(root) => std::slice::from_ref(root),
+            FolderSelection::Group(roots) | FolderSelection::Worktrees(roots) => roots,
+        }
     }
 
     /// The repositories the window lists: no more than a folder adds to the project list (#113), and whether some
     /// were left out (the search goes one past, to tell).
     pub fn listed(&self) -> (Vec<PathBuf>, bool) {
         let most = git::DISCOVERY_LIMIT;
-        (self.roots.iter().take(most).cloned().collect(), self.roots.len() > most)
+        (self.roots().iter().take(most).cloned().collect(), self.roots().len() > most)
     }
 
     /// What tells this window from another folder's: the repository the folder is in (as git names it, whichever of
     /// its folders the launch was in, and whatever link led there), or the folder itself.
     pub fn identity(&self) -> &Path {
-        match self.roots.first() {
-            Some(root) if self.in_repository => root,
+        match &self.selection {
+            FolderSelection::Repository(root) => root,
             _ => &self.folder,
         }
     }
@@ -112,7 +106,7 @@ pub fn window_title(file: Option<&str>, project: Option<&str>, single: Option<&S
         parts.push(project.to_string());
     }
     if let Some(single) = single {
-        if !single.in_repository || parts.is_empty() {
+        if !matches!(single.selection, FolderSelection::Repository(_)) || parts.is_empty() {
             parts.extend(single.identity().file_name().map(|name| name.to_string_lossy().into_owned()));
         }
     }
@@ -181,11 +175,11 @@ mod tests {
     fn a_folders_window_lists_no_more_than_a_folder_adds() {
         let most = git::DISCOVERY_LIMIT;
         let base = PathBuf::from("/work");
-        let many = SingleRepository { folder: base.clone(), roots: (0..=most).map(|i| base.join(format!("svc-{i}"))).collect(), in_repository: false };
+        let many = SingleRepository { folder: base.clone(), selection: FolderSelection::Group((0..=most).map(|i| base.join(format!("svc-{i}"))).collect()) };
         let (listed, cut) = many.listed();
         assert_eq!((listed.len(), cut), (most, true));
         assert_eq!(listed[0], base.join("svc-0"));
-        let few = SingleRepository { folder: base.clone(), roots: vec![base.join("app"), base.join("site")], in_repository: false };
+        let few = SingleRepository { folder: base.clone(), selection: FolderSelection::Group(vec![base.join("app"), base.join("site")]) };
         assert_eq!(few.listed(), (vec![base.join("app"), base.join("site")], false));
     }
 
@@ -194,8 +188,8 @@ mod tests {
     #[test]
     fn titles_tell_folder_windows_apart() {
         let base = PathBuf::from("/home/me/work");
-        let holding = SingleRepository { folder: base.clone(), roots: vec![base.join("app"), base.join("site")], in_repository: false };
-        let inside = SingleRepository { folder: base.join("app/src"), roots: vec![base.join("app")], in_repository: true };
+        let holding = SingleRepository { folder: base.clone(), selection: FolderSelection::Group(vec![base.join("app"), base.join("site")]) };
+        let inside = SingleRepository { folder: base.join("app/src"), selection: FolderSelection::Repository(base.join("app")) };
         assert_eq!(window_title(Some("README.md"), Some("app"), None), "README.md — app — DiffCode");
         assert_eq!(window_title(None, None, None), "DiffCode");
         assert_eq!(window_title(Some("README.md"), Some("app"), Some(&inside)), "README.md — app — DiffCode");
@@ -276,12 +270,12 @@ mod tests {
     #[test]
     fn a_window_is_known_by_its_repository() {
         let root = PathBuf::from("/work/app");
-        let at_root = SingleRepository { folder: root.clone(), roots: vec![root.clone(), root.join("vendor/lib")], in_repository: true };
-        let in_src = SingleRepository { folder: root.join("src"), roots: vec![root.clone()], in_repository: true };
+        let at_root = SingleRepository { folder: root.clone(), selection: FolderSelection::Repository(root.clone()) };
+        let in_src = SingleRepository { folder: root.join("src"), selection: FolderSelection::Repository(root.clone()) };
         assert_eq!(at_root.identity(), root.as_path());
         assert_eq!(in_src.identity(), root.as_path());
         assert_eq!(at_root.key(), in_src.key());
-        let plain = SingleRepository { folder: PathBuf::from("/work"), roots: vec![root.clone(), PathBuf::from("/work/site")], in_repository: false };
+        let plain = SingleRepository { folder: PathBuf::from("/work"), selection: FolderSelection::Group(vec![root.clone(), PathBuf::from("/work/site")]) };
         assert_eq!(plain.identity(), Path::new("/work"));
         assert_ne!(plain.key(), at_root.key());
     }
@@ -304,13 +298,13 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         let open = |cwd: &Path| decide(&[], Some(cwd), Some(&home), &[], 3);
         let Launch::Single(single) = open(&app.join("src")) else { panic!("not a window of its own") };
-        assert_eq!(single.roots.len(), 1);
-        assert!(same(&single.roots[0], &app), "{:?}", single.roots);
+        assert_eq!(single.roots().len(), 1);
+        assert!(same(&single.roots()[0], &app), "{:?}", single.roots());
         assert!(same(single.identity(), &app));
         let Launch::Single(at_root) = open(&app) else { panic!("not a window of its own") };
         assert_eq!(at_root.key(), single.key());
         let Launch::Single(both) = open(&work) else { panic!("not a window of its own") };
-        assert_eq!(both.roots, vec![app.clone(), site.clone()]);
+        assert_eq!(both.roots(), vec![app.clone(), site.clone()]);
         assert_eq!(both.identity(), work.as_path());
         assert_eq!(open(&empty), Launch::Main(Some(empty.clone())));
         assert_eq!(open(&home.clone()), Launch::Main(None));
@@ -330,10 +324,24 @@ mod tests {
             assert!(status.success());
         }
         let Launch::Single(tools) = open(&inner) else { panic!("not a window of its own") };
-        assert!(!tools.in_repository);
-        assert_eq!(tools.roots, vec![inner.join("one"), inner.join("two")]);
+        assert!(matches!(tools.selection, FolderSelection::Group(_)));
+        assert_eq!(tools.roots(), vec![inner.join("one"), inner.join("two")]);
         let Launch::Single(plain) = open(&outer) else { panic!("not a window of its own") };
-        assert!(plain.in_repository && same(&plain.roots[0], &outer));
+        assert!(matches!(plain.selection, FolderSelection::Repository(_)) && same(&plain.roots()[0], &outer));
+
+        // A worktree group has its own window even if it contains just one worktree (#121).
+        let group = outer.join("group");
+        let linked = group.join("linked");
+        git::run(&outer, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--no-gpg-sign", "--allow-empty", "-m", "Initial"]).unwrap();
+        git::run(&outer, ["worktree", "add", "--detach", "group/linked"]).unwrap();
+        let Launch::Single(chosen) = open(&group) else { panic!("not a window of its own") };
+        assert_eq!(chosen.identity(), group);
+        assert!(!chosen.selection.looks_inside());
+        let Launch::Single(alone) = open(&linked) else { panic!("not a window of its own") };
+        assert!(!alone.selection.looks_inside());
+        assert!(same(alone.identity(), &linked));
+        assert_eq!(chosen.selection, FolderSelection::Worktrees(vec![linked]));
+        assert_ne!(chosen.key(), plain.key());
     }
 
     /// Git names a temporary folder by its real path (macOS: /private/var for /var).

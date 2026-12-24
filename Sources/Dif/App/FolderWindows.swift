@@ -9,6 +9,8 @@ struct SingleRepository: Equatable {
     var roots: [URL]
     /// The folder is in the first of them (or is it), rather than holding them.
     var inRepository: Bool
+    /// A work tree or a group of them already lists everything the user chose.
+    var lookInside = true
 
     /// What tells this window from another folder's: the repository the folder is in, as git names it (whichever of
     /// its folders was asked for, and whatever link led there), or the folder itself.
@@ -19,13 +21,9 @@ struct SingleRepository: Equatable {
 
     /// The folder's repositories: the one it is in, or those in it, `depth` levels down; nil when there are none.
     static func find(_ folder: URL, depth: Int) async -> SingleRepository? {
-        if let root = await Git.chosenRepository(for: folder, depth: depth) {
-            return SingleRepository(folder: folder, roots: [root], inRepository: true)
-        }
-        // Inside a repository (#111), only the repositories of their own: its linked work trees belong to it.
-        let inside = await Git.repositoryRoot(for: folder) != nil
-        let roots = Git.nestedRepositories(in: folder, maxDepth: depth).filter { !inside || Git.isIndependentRepository($0) }
-        return roots.isEmpty ? nil : SingleRepository(folder: folder, roots: roots, inRepository: false)
+        let chosen = await Git.selection(for: folder, depth: depth)
+        guard !chosen.roots.isEmpty else { return nil }
+        return SingleRepository(folder: folder, roots: chosen.roots, inRepository: chosen.inRepository, lookInside: chosen.lookInside)
     }
 
     /// The repositories the window lists: no more than a folder adds to the project list (#113), and whether some

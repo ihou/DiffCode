@@ -715,13 +715,13 @@ impl App {
             self.start_updates(platform.http_get(), platform.http_download(), platform.update_installer());
         }
         // The repositories inside a window's own: looking for them takes git a while, so they come a moment later.
-        if self.single.is_some() {
+        if self.single.as_ref().is_some_and(|s| s.selection.looks_inside()) {
             let depth = self.settings.scan_depth as usize;
             for (id, url) in self.projects.iter().map(|p| (p.id, p.url.clone())).collect::<Vec<_>>() {
                 self.jobs.spawn(
                     {
                         let url = url.clone();
-                        move || git::repositories_for(&url, depth)
+                        move || git::repositories_within(&url, depth)
                     },
                     move |app: &mut App, found: Vec<PathBuf>| {
                         app.list_inside(id, &url, found);
@@ -1053,14 +1053,16 @@ impl App {
                 let mut cut = false;
                 for directory in folders {
                     // The repository chosen, or those in a plain folder, and the repositories inside them.
-                    let (found, more) = git::discover(&directory, depth);
+                    let selection = git::select_folder(&directory, depth);
+                    let is_group = !matches!(selection, git::FolderSelection::Repository(_));
+                    let (found, more) = selection.discover();
                     cut |= more;
                     if found.is_empty() {
                         rejected += 1;
                         if refusal.is_none() {
                             refusal = git::refusal(&directory, &[]);
                         }
-                    } else if git::chosen_repository(&directory, depth).is_none() {
+                    } else if is_group {
                         // A plain folder stays in the list as the group of its repositories (#32), as does one inside
                         // a repository that holds repositories of its own (#111).
                         groups.push(directory.clone());
@@ -1236,7 +1238,7 @@ impl App {
         let projects: Vec<(ProjectId, PathBuf)> = ids.iter().filter_map(|id| Some((*id, self.project(*id)?.url.clone()))).collect();
         let depth = self.settings.scan_depth as usize;
         self.jobs.spawn(
-            move || projects.into_iter().map(|(id, url)| (id, git::repositories_for(&url, depth), url)).collect(),
+            move || projects.into_iter().map(|(id, url)| (id, git::repositories_within(&url, depth), url)).collect(),
             move |app: &mut App, found: Vec<(ProjectId, Vec<PathBuf>, PathBuf)>| {
                 let added: usize = found.into_iter().map(|(id, inside, url)| app.list_inside(id, &url, inside)).sum();
                 if added == 0 {
@@ -1668,7 +1670,7 @@ impl App {
         }
         let depth = self.settings.scan_depth as usize;
         self.jobs.spawn(
-            move || git::repositories_for(&folder, depth),
+            move || git::repositories_within(&folder, depth),
             move |app: &mut App, found: Vec<PathBuf>| {
                 let mut added = 0;
                 for root in found {

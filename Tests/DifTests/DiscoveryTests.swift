@@ -60,6 +60,64 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(names(found), expected)
     }
 
+    /// #121: the chosen folder groups work trees from different repositories, even inside an ignored folder.
+    func testChoosingAWorktreeGroupKeepsBothWindowsInsideIt() async throws {
+        let workspace = base.appendingPathComponent("workspace")
+        let group = workspace.appendingPathComponent("vendor/feature")
+        for (source, name) in [("api", "service-10"), ("web", "service-2")] {
+            let main = workspace.appendingPathComponent(source)
+            try git(main, "commit", "-q", "--allow-empty", "-m", "Initial")
+            try git(main, "worktree", "add", "-q", group.appendingPathComponent(name).path, "-b", "feature")
+            try git(main, "worktree", "add", "-q", workspace.appendingPathComponent("vendor/other/" + name).path, "-b", "other")
+        }
+        let direct = ["workspace/vendor/feature/service-2", "workspace/vendor/feature/service-10"]
+        let chosen = await Git.chosenRepository(for: group)
+        XCTAssertNil(chosen)
+        let found = await Git.discover(for: group)
+        XCTAssertEqual(names(found.repositories), direct)
+        XCTAssertTrue(found.isGroup)
+        XCTAssertFalse(found.cut)
+
+        let window = await SingleRepository.find(group, depth: 2)
+        XCTAssertEqual(window?.identity, group.standardizedFileURL.path)
+        XCTAssertEqual(window?.inRepository, false)
+        XCTAssertEqual(window?.lookInside, false)
+        XCTAssertEqual(names(try XCTUnwrap(window).roots), direct)
+        let limited = await Git.discover(for: group, most: 1)
+        XCTAssertEqual(names(limited.repositories), [direct[0]])
+        XCTAssertTrue(limited.cut)
+
+        let single = await Git.repositories(for: group.appendingPathComponent("service-2"))
+        XCTAssertEqual(names(single), [direct[0]])
+        let outer = await Git.repositories(for: workspace)
+        XCTAssertEqual(names(outer), expected)
+    }
+
+    func testWorktreeGroupStopsAtItsDirectWorktrees() async throws {
+        let workspace = base.appendingPathComponent("workspace")
+        try git(workspace, "worktree", "add", "-q", "group/direct", "-b", "direct")
+        try git(workspace, "worktree", "add", "-q", "group/deeper/other", "-b", "other")
+        try repository("group/direct/nested")
+        try repository("group/unrelated")
+        let group = workspace.appendingPathComponent("group")
+        let found = await Git.repositories(for: group, depth: 3)
+        XCTAssertEqual(names(found), ["workspace/group/direct"])
+        let single = await Git.discover(for: group.appendingPathComponent("direct"))
+        XCTAssertEqual(names(single.repositories), ["workspace/group/direct"])
+        XCTAssertFalse(single.isGroup)
+    }
+
+    func testRefreshingAnEmptyGroupDoesNotFallBackToItsEnclosingRepository() async throws {
+        let workspace = base.appendingPathComponent("workspace")
+        let group = workspace.appendingPathComponent("group")
+        try git(workspace, "worktree", "add", "-q", "group/direct", "-b", "direct")
+        try git(workspace, "worktree", "remove", "group/direct")
+        let refreshed = await Git.repositories(within: group, depth: 2)
+        XCTAssertTrue(refreshed.isEmpty)
+        let chosen = await Git.chosenRepository(for: group)
+        XCTAssertEqual(chosen.map { names([$0]) }, ["workspace"])
+    }
+
     /// A folder inside the repository that holds none of its own adds the repository, as choosing it would.
     func testAFolderInsideTheRepositoryAddsTheSame() async throws {
         let notes = base.appendingPathComponent("workspace/notes")

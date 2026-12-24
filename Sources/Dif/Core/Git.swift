@@ -472,25 +472,69 @@ enum Git {
     /// The most repositories one chosen folder adds: a folder of a hundred services and their work trees fits (#113).
     static let discoveryLimit = 300
 
-    /// The repository a folder the user chose stands for: the one it is in. Not a folder inside one that holds
-    /// repositories of its own (#111), as a workspace in a home folder kept in git does: that one stands for those, as a
-    /// plain folder does, `depth` levels down. Nil for a plain folder. On another computer, the one it is in, as before.
-    static func chosenRepository(for directory: URL, depth: Int = Settings.defaultScanDepth) async -> URL? {
-        guard let root = await repositoryRoot(for: directory) else { return nil }
-        if directory.isSSH || FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) { return root }
-        return nestedRepositories(in: directory, maxDepth: depth).contains(where: isIndependentRepository) ? nil : root
+    /// Decide what the chosen folder stands for once, before either window looks inside its repositories.
+    struct FolderSelection {
+        var roots: [URL]
+        var inRepository = false
+        var lookInside = true
     }
 
-    /// The repositories a folder the user chose stands for: the one it is in, or those inside a plain folder
-    /// (`depth` levels down, D#101), each followed by the independent repositories inside it (a workspace that is a
-    /// repository itself, with others in it).
+    static func selection(for directory: URL, depth: Int, allowEnclosingRepository: Bool = true) async -> FolderSelection {
+        if directory.isSSH {
+            if let root = await repositoryRoot(for: directory) { return FolderSelection(roots: [root], inRepository: true) }
+            return FolderSelection(roots: await SSH.nestedRepositories(in: directory, maxDepth: depth))
+        }
+
+        // An explicit repository (including a single work tree) takes precedence over anything in it.
+        let own = repositoryKind(directory)
+        if let own, let root = await repositoryRoot(for: directory) {
+            return FolderSelection(roots: [root], inRepository: true, lookInside: own == .independent)
+        }
+        let folders = depth > 0 ? subfolders(in: directory) : []
+        if own == nil {
+            // #121: the work trees immediately inside the chosen folder are the whole group. Git would
+            // otherwise walk up past it and name an enclosing repository, even when it ignores this folder.
+            var linked: [URL] = []
+            for folder in folders where repositoryKind(folder) == .linkedWorktree {
+                linked.append(folder)
+                if linked.count > discoveryLimit { break }
+            }
+            if !linked.isEmpty { return FolderSelection(roots: linked, lookInside: false) }
+        }
+        let nested = nestedRepositories(in: folders, maxDepth: depth)
+        guard own == nil, let root = await repositoryRoot(for: directory) else { return FolderSelection(roots: nested) }
+        // An ordinary subfolder stands for its own repositories (#111), or the enclosing one if it holds
+        // none. Refreshing a group or project that has emptied must never bring in that enclosing repository.
+        let independent = nested.filter(isIndependentRepository)
+        if independent.isEmpty && allowEnclosingRepository {
+            return FolderSelection(roots: [root], inRepository: true, lookInside: repositoryKind(root) != .linkedWorktree)
+        }
+        return FolderSelection(roots: independent)
+    }
+
+    /// Nil when the folder stands for a group.
+    static func chosenRepository(for directory: URL, depth: Int = Settings.defaultScanDepth) async -> URL? {
+        let chosen = await selection(for: directory, depth: depth)
+        return chosen.inRepository ? chosen.roots.first : nil
+    }
+
+    /// The repositories a folder stands for, including the ones inside them unless work trees were chosen (#121).
     static func repositories(for directory: URL, depth: Int = Settings.defaultScanDepth) async -> [URL] {
         await discover(for: directory, depth: depth).repositories
     }
 
-    /// `repositories(for:)`, and whether the folder holds more than `most`, so some were left out.
-    static func discover(for directory: URL, depth: Int = Settings.defaultScanDepth,
-                         most: Int = discoveryLimit) async -> (repositories: [URL], cut: Bool) {
+    /// Refresh only what is inside a previously added project or group.
+    static func repositories(within directory: URL, depth: Int) async -> [URL] {
+        await discover(for: directory, depth: depth, allowEnclosingRepository: false).repositories
+    }
+
+    /// Repositories, whether some were left out, and whether the folder should be kept as a group.
+    static func discover(for directory: URL, depth: Int = Settings.defaultScanDepth, most: Int = discoveryLimit,
+                         allowEnclosingRepository: Bool = true) async -> (repositories: [URL], cut: Bool, isGroup: Bool) {
+        let chosen = await selection(for: directory, depth: depth, allowEnclosingRepository: allowEnclosingRepository)
+        if !chosen.lookInside {
+            return (Array(chosen.roots.prefix(most)), chosen.roots.count > most, !chosen.inRepository)
+        }
         var found: [URL] = []
         var seen = Set<String>()
         var cut = false
@@ -502,24 +546,8 @@ enum Git {
             found.append(repository)
             for inner in await repositories(inside: repository) { await add(inner) }
         }
-        if directory.isSSH {
-            // On another computer (#13): the repository named, or the repositories in a plain folder, found by one command
-            // there. Each with those inside it (#125), as here.
-            if let root = await repositoryRoot(for: directory) {
-                await add(root)
-            } else {
-                for repository in await SSH.nestedRepositories(in: directory, maxDepth: depth) { await add(repository) }
-            }
-        } else if let root = await chosenRepository(for: directory, depth: depth) {
-            await add(root)
-        } else {
-            // A folder inside a repository (#111): the linked work trees in it belong to that one.
-            let inside = await repositoryRoot(for: directory) != nil
-            for repository in nestedRepositories(in: directory, maxDepth: depth) where !inside || isIndependentRepository(repository) {
-                await add(repository)
-            }
-        }
-        return (found, cut)
+        for repository in chosen.roots { await add(repository) }
+        return (found, cut, !chosen.inRepository)
     }
 
     /// The independent repositories in a repository's work tree, by what git says of its folders: one git does
@@ -562,37 +590,52 @@ enum Git {
         return found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
-    /// Whether a folder is a repository of its own: `.git` is a folder, or a file that names one elsewhere
-    /// (`--separate-git-dir`). A linked work tree's `.git` file points into its repository's `worktrees`.
-    static func isIndependentRepository(_ folder: URL) -> Bool {
+    private enum RepositoryKind { case independent, linkedWorktree }
+
+    /// A linked work tree's .git file names the worktrees/<id> directory. A submodule or a separate
+    /// git directory can have "worktrees" elsewhere in its path.
+    private static func repositoryKind(_ folder: URL) -> RepositoryKind? {
         let dotGit = folder.appendingPathComponent(".git")
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDirectory) else { return false }
-        if isDirectory.boolValue { return true }
-        guard let text = try? String(contentsOf: dotGit, encoding: .utf8) else { return false }
-        return !text.replacingOccurrences(of: "\\", with: "/").contains("/worktrees/")
+        guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDirectory) else { return nil }
+        if isDirectory.boolValue { return .independent }
+        guard (try? dotGit.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let text = try? String(contentsOf: dotGit, encoding: .utf8), text.hasPrefix("gitdir: ") else { return nil }
+        let path = text.dropFirst("gitdir: ".count).trimmingCharacters(in: .newlines).replacingOccurrences(of: "\\", with: "/")
+        guard !path.isEmpty, !path.contains(where: { $0.isNewline || $0 == "\0" }) else { return nil }
+        return path.split(separator: "/").dropLast().last == "worktrees" ? .linkedWorktree : .independent
     }
 
-    /// Repositories directly inside a plain folder (handy for multi-repo workspaces).
+    static func isIndependentRepository(_ folder: URL) -> Bool {
+        repositoryKind(folder) == .independent
+    }
+
+    private static func subfolders(in directory: URL) -> [URL] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                         options: [.skipsHiddenFiles]) else { return [] }
+        return entries.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
     static func nestedRepositories(in url: URL, maxDepth: Int = 2) -> [URL] {
-        let fm = FileManager.default
+        maxDepth > 0 ? nestedRepositories(in: subfolders(in: url), maxDepth: maxDepth) : []
+    }
+
+    /// Reuse the first level already checked for a work tree group.
+    private static func nestedRepositories(in folders: [URL], maxDepth: Int) -> [URL] {
         var found: [URL] = []
-        func scan(_ dir: URL, depth: Int) {
-            guard depth <= maxDepth,
-                  let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey],
-                                                            options: [.skipsHiddenFiles]) else { return }
-            for entry in entries.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
-                guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-                if fm.fileExists(atPath: entry.appendingPathComponent(".git").path) {
+        func scan(_ folders: [URL], depth: Int) {
+            for entry in folders {
+                if FileManager.default.fileExists(atPath: entry.appendingPathComponent(".git").path) {
                     found.append(entry)
-                } else {
-                    scan(entry, depth: depth + 1)
+                } else if depth < maxDepth {
+                    scan(subfolders(in: entry), depth: depth + 1)
                 }
                 // One past the most a folder adds, so `discover` can tell some were left out.
                 if found.count > discoveryLimit { return }
             }
         }
-        scan(url, depth: 1)
+        scan(folders, depth: 1)
         return found
     }
 }

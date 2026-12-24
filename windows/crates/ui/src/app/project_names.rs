@@ -139,7 +139,7 @@ mod tests {
         app.set_display_name(shop, "Shop App");
 
         let mut window = App::new(Settings::load(&file));
-        window.open_single(crate::app::launch::SingleRepository { folder: dir.path().to_path_buf(), roots: Vec::new(), in_repository: false });
+        window.open_single(crate::app::launch::SingleRepository { folder: dir.path().to_path_buf(), selection: crate::core::git::FolderSelection::Group(Vec::new()) });
         let there = window.install(dir.path().join("shop"));
         assert_eq!(window.project(there).unwrap().name, "Shop App");
         window.remove_project(there);

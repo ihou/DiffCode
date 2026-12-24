@@ -274,9 +274,10 @@ final class AppStore {
         projects.forEach { $0.refresh() }
         reorderProjects(within: 5)
         syncViewer()
+        guard single.lookInside else { return }
         for project in projects {
             Task { @MainActor in
-                let found = await Git.repositories(for: project.url, depth: self.settings.scanDepth)
+                let found = await Git.repositories(within: project.url, depth: self.settings.scanDepth)
                 self.listInside(project, found)
             }
         }
@@ -534,6 +535,11 @@ final class AppStore {
                     let found = await Git.discover(for: directory, depth: self.settings.scanDepth)
                     roots = found.repositories
                     cut = cut || found.cut
+                    // A folder window is itself the group. The main window keeps it in the sidebar (#32).
+                    if found.isGroup, !roots.isEmpty, self.isMainWindow {
+                        let folder = directory.standardizedFileURL.path
+                        if !self.projectGroups.contains(folder) { self.projectGroups.append(folder) }
+                    }
                 } else {
                     // A file: the repository it is in, never the ones beside it; in none, it shows on its own. In
                     // one git will not open (another user's), git's reason, as for a folder.
@@ -548,13 +554,6 @@ final class AppStore {
                     // Those in it that were taken out of the list stay out: it is the file that was asked for.
                     roots = await Git.repositories(for: root, depth: self.settings.scanDepth)
                         .filter { $0.projectKey == root.projectKey || !self.removedProjects.contains($0.projectKey) }
-                }
-                // A plain folder stays in the list as the group of its repositories (#32), in the main window: a
-                // window of one folder is that group already.
-                if !roots.isEmpty, isDirectory.boolValue, self.isMainWindow,
-                   await Git.chosenRepository(for: directory, depth: self.settings.scanDepth) == nil {
-                    let folder = directory.standardizedFileURL.path
-                    if !self.projectGroups.contains(folder) { self.projectGroups.append(folder) }
                 }
                 if roots.isEmpty {
                     rejected += 1
@@ -640,7 +639,7 @@ final class AppStore {
         Task { @MainActor in
             var added = 0
             for project in looked {
-                let found = await Git.repositories(for: project.url, depth: self.settings.scanDepth)
+                let found = await Git.repositories(within: project.url, depth: self.settings.scanDepth)
                 added += self.listInside(project, found)
             }
             guard added > 0 else { return }
@@ -814,7 +813,7 @@ final class AppStore {
         for project in projects where project.key.hasPrefix(folder + "/") { project.refresh() }
         Task { @MainActor in
             // A folder on another computer (#13) is kept by its address.
-            let found = await Git.repositories(for: URL(projectKey: folder), depth: self.settings.scanDepth)
+            let found = await Git.repositories(within: URL(projectKey: folder), depth: self.settings.scanDepth)
             var added = 0
             for root in found {
                 let path = root.projectKey

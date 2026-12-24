@@ -766,69 +766,117 @@ pub fn parse_worktrees(text: &str, path: impl Fn(&str) -> PathBuf) -> Vec<Worktr
 /// The most repositories one chosen folder adds: a folder of a hundred services and their work trees fits (#113).
 pub const DISCOVERY_LIMIT: usize = 300;
 
-/// The repository a folder the user chose stands for: the one it is in. Not a folder inside one that holds
-/// repositories of its own (#111), as a folder in a home kept in git holds a workspace: that one stands for those, as
-/// a plain folder does, and None says so. None for a plain folder too. On another computer, the one it is in.
-pub fn chosen_repository(directory: &Path, max_depth: usize) -> Option<PathBuf> {
-    let root = repository_root(directory)?;
-    if ssh::is_remote(directory) || directory.join(".git").exists() {
-        return Some(root);
-    }
-    let own = nested_repositories(directory, max_depth).into_iter().any(|r| is_independent_repository(&r));
-    (!own).then_some(root)
+/// What a chosen folder stands for, before looking inside each repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderSelection {
+    Repository(PathBuf),
+    Group(Vec<PathBuf>),
+    /// Only the linked worktrees directly in the chosen folder (#121).
+    Worktrees(Vec<PathBuf>),
 }
 
-/// The repositories a folder the user chose stands for: the one it is in (`chosen_repository`), or those inside a
-/// plain folder (`max_depth` levels down), each followed by the independent repositories inside it (a workspace that
-/// is a repository itself, with others in it).
+pub fn select_folder(directory: &Path, max_depth: usize) -> FolderSelection {
+    selection(directory, max_depth, true)
+}
+
+/// Refreshing a project or group must not find its parent when a worktree or its gitfile has gone.
+pub fn repositories_within(directory: &Path, max_depth: usize) -> Vec<PathBuf> {
+    selection(directory, max_depth, false).discover().0
+}
+
+fn selection(directory: &Path, max_depth: usize, allow_parent: bool) -> FolderSelection {
+    use FolderSelection::*;
+    if let Some(at) = ssh::location(directory) {
+        return repository_root(directory).map_or_else(|| Group(ssh::nested_repositories(&at, max_depth)), Repository);
+    }
+    if directory.join(".git").exists() {
+        return repository_root(directory).map_or_else(|| Group(nested_repositories(directory, max_depth)), Repository);
+    }
+
+    // The chosen folder sets the boundary even if Git would walk up to an enclosing repository.
+    let dirs = subfolders(directory);
+    let linked: Vec<_> = dirs.iter()
+        .filter(|dir| repository_kind(dir) == Some(RepositoryKind::Linked))
+        .take(DISCOVERY_LIMIT + 1)
+        .cloned()
+        .collect();
+    if !linked.is_empty() {
+        return Worktrees(linked);
+    }
+    let root = repository_root(directory);
+    let mut nested = scan_repositories(dirs, max_depth);
+    if let Some(path) = root {
+        // A folder inside a repository that holds repositories of its own stands for those (#111).
+        nested.retain(|r| is_independent_repository(r));
+        if allow_parent && nested.is_empty() {
+            return Repository(path);
+        }
+    }
+    Group(nested)
+}
+
+pub fn chosen_repository(directory: &Path, max_depth: usize) -> Option<PathBuf> {
+    match select_folder(directory, max_depth) {
+        FolderSelection::Repository(path) => Some(path),
+        _ => None,
+    }
+}
+
+/// The repositories a folder the user chose stands for, including those inside them unless it is a worktree group.
 pub fn repositories_for(directory: &Path, max_depth: usize) -> Vec<PathBuf> {
     discover(directory, max_depth).0
 }
 
-/// `repositories_for`, and whether the folder holds more than `DISCOVERY_LIMIT`, so some were left out.
 pub fn discover(directory: &Path, max_depth: usize) -> (Vec<PathBuf>, bool) {
-    discover_up_to(directory, max_depth, DISCOVERY_LIMIT)
+    select_folder(directory, max_depth).discover()
 }
 
-fn discover_up_to(directory: &Path, max_depth: usize, most: usize) -> (Vec<PathBuf>, bool) {
-    fn add(repository: PathBuf, found: &mut Vec<PathBuf>, cut: &mut bool, most: usize) {
-        if found.contains(&repository) {
-            return;
-        }
-        if found.len() >= most {
-            *cut = true;
-            return;
-        }
-        found.push(repository.clone());
-        for inner in repositories_inside(&repository) {
-            add(inner, found, cut, most);
+impl FolderSelection {
+    /// A worktree selected alone or in a group brings no repositories nested in it.
+    pub fn looks_inside(&self) -> bool {
+        match self {
+            Self::Worktrees(_) => false,
+            Self::Repository(root) => ssh::is_remote(root) || repository_kind(root) != Some(RepositoryKind::Linked),
+            Self::Group(_) => true,
         }
     }
-    let mut found = Vec::new();
-    let mut cut = false;
-    if let Some(at) = ssh::location(directory) {
-        // On another computer (#13): the repository there, or — when the folder is a plain one holding several, as a
-        // workspace usually is — the repositories inside it, found by asking the shell there rather than by reading a
-        // disk this computer does not have. Each with those inside it (#125), as here.
-        let roots = repository_root(directory).map_or_else(|| ssh::nested_repositories(&at, max_depth), |root| vec![root]);
-        for repository in roots {
-            add(repository, &mut found, &mut cut, most);
-        }
-        return (found, cut);
+
+    /// The repositories to list, and whether there were more than the limit (#113).
+    pub fn discover(self) -> (Vec<PathBuf>, bool) {
+        self.discover_up_to(DISCOVERY_LIMIT)
     }
-    match chosen_repository(directory, max_depth) {
-        Some(root) => add(root, &mut found, &mut cut, most),
-        None => {
-            // A folder inside a repository (#111): the linked work trees in it belong to that one.
-            let inside = repository_root(directory).is_some();
-            for repository in nested_repositories(directory, max_depth) {
-                if !inside || is_independent_repository(&repository) {
-                    add(repository, &mut found, &mut cut, most);
-                }
+
+    fn discover_up_to(self, most: usize) -> (Vec<PathBuf>, bool) {
+        fn add(repository: PathBuf, found: &mut Vec<PathBuf>, cut: &mut bool, most: usize) {
+            if found.contains(&repository) {
+                return;
+            }
+            if found.len() >= most {
+                *cut = true;
+                return;
+            }
+            found.push(repository.clone());
+            for inner in repositories_inside(&repository) {
+                add(inner, found, cut, most);
             }
         }
+        let inside = self.looks_inside();
+        let mut roots = match self {
+            Self::Repository(root) => vec![root],
+            Self::Group(roots) | Self::Worktrees(roots) => roots,
+        };
+        if !inside {
+            let cut = roots.len() > most;
+            roots.truncate(most);
+            return (roots, cut);
+        }
+        let mut found = Vec::new();
+        let mut cut = false;
+        for root in roots {
+            add(root, &mut found, &mut cut, most);
+        }
+        (found, cut)
     }
-    (found, cut)
 }
 
 /// The independent repositories in a repository's work tree, by what git says of its folders: one git does not
@@ -901,41 +949,71 @@ pub fn parse_submodule_paths(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Whether a folder is a repository of its own: `.git` is a folder, or a file that names one elsewhere
-/// (`--separate-git-dir`). A linked work tree's `.git` file points into its repository's `worktrees`.
-pub fn is_independent_repository(folder: &Path) -> bool {
-    let dot_git = folder.join(".git");
-    if dot_git.is_dir() {
-        return true;
+#[derive(Debug, PartialEq, Eq)]
+enum RepositoryKind {
+    Independent,
+    Linked,
+}
+
+/// A submodule or a separate git directory may have "worktrees" elsewhere in its path.
+fn gitfile_kind(text: &str) -> Option<RepositoryKind> {
+    let path = text.trim_end().strip_prefix("gitdir: ")?.replace('\\', "/");
+    if path.is_empty() || path.contains(['\r', '\n', '\0']) {
+        return None;
     }
-    std::fs::read_to_string(&dot_git).map(|text| !text.replace('\\', "/").contains("/worktrees/")).unwrap_or(false)
+    let linked = Path::new(&path).parent().is_some_and(|parent| parent.ends_with("worktrees"));
+    Some(if linked { RepositoryKind::Linked } else { RepositoryKind::Independent })
+}
+
+fn repository_kind(folder: &Path) -> Option<RepositoryKind> {
+    let dot_git = folder.join(".git");
+    let metadata = dot_git.metadata().ok()?;
+    if metadata.is_dir() {
+        return Some(RepositoryKind::Independent);
+    }
+    if !metadata.is_file() {
+        return None;
+    }
+    gitfile_kind(&std::fs::read_to_string(dot_git).ok()?)
+}
+
+pub fn is_independent_repository(folder: &Path) -> bool {
+    repository_kind(folder) == Some(RepositoryKind::Independent)
+}
+
+fn subfolders(path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(path) else { return Vec::new() };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort_by(|a, b| {
+        natural_cmp(
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    });
+    dirs
 }
 
 /// Repositories directly inside a plain folder (handy for multi-repo workspaces).
 pub fn nested_repositories(path: &Path, max_depth: usize) -> Vec<PathBuf> {
+    scan_repositories(subfolders(path), max_depth)
+}
+
+fn scan_repositories(dirs: Vec<PathBuf>, max_depth: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    fn scan(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>) {
+    fn scan(dirs: Vec<PathBuf>, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>) {
         if depth > max_depth {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.path())
-            .collect();
-        dirs.sort_by(|a, b| {
-            natural_cmp(
-                &a.file_name().unwrap_or_default().to_string_lossy(),
-                &b.file_name().unwrap_or_default().to_string_lossy(),
-            )
-        });
         for entry in dirs {
             if entry.join(".git").exists() {
                 found.push(entry);
-            } else {
-                scan(&entry, depth + 1, max_depth, found);
+            } else if depth < max_depth {
+                scan(subfolders(&entry), depth + 1, max_depth, found);
             }
             // One past the most a folder adds, so `discover` can tell some were left out.
             if found.len() > DISCOVERY_LIMIT {
@@ -943,7 +1021,7 @@ pub fn nested_repositories(path: &Path, max_depth: usize) -> Vec<PathBuf> {
             }
         }
     }
-    scan(path, 1, max_depth, &mut found);
+    scan(dirs, 1, max_depth, &mut found);
     found
 }
 
@@ -2146,6 +2224,55 @@ worktree /w/gone\nHEAD 4d15\ndetached\nprunable gitdir file points to non-existe
         }
     }
 
+    #[test]
+    fn a_worktree_gitfile_names_an_entry_in_worktrees() {
+        assert_eq!(gitfile_kind("gitdir: ../../repo/.git/worktrees/a\n"), Some(RepositoryKind::Linked));
+        assert_eq!(gitfile_kind("gitdir: C:\\repo\\.git\\worktrees\\a\r\n"), Some(RepositoryKind::Linked));
+        assert_eq!(gitfile_kind("gitdir: /worktrees/project/repo/.git/modules/sub\n"), Some(RepositoryKind::Independent));
+        assert_eq!(gitfile_kind("not a gitfile: /repo/.git/worktrees/a\n"), None);
+        assert_eq!(gitfile_kind("gitdir: \n"), None);
+    }
+
+    /// A chosen worktree group lists only the linked worktrees directly in it (#121).
+    #[test]
+    fn a_worktree_group_stays_inside_the_chosen_folder() {
+        if !is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let group = outer.join("groups/selected");
+        let first = group.join("repo-2");
+        let last = group.join("repo-10");
+        std::fs::create_dir_all(&outer).unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+            cmd(&outer, identity.iter().chain(args).copied()).run().unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Initial"]);
+        std::fs::write(outer.join(".gitignore"), "groups/\n").unwrap();
+        for path in ["groups/selected/repo-10", "groups/selected/repo-2", "groups/other/repo", "groups/selected/deeper/repo"] {
+            git(&["worktree", "add", "-q", "--detach", path]);
+        }
+        git(&["init", "-q", "sibling"]);
+        assert_eq!(chosen_repository(&group, 3), None);
+        assert_eq!(repositories_for(&group, 3), [first.clone(), last.clone()]);
+        assert_eq!(repositories_within(&group, 3), [first.clone(), last.clone()]);
+        let empty = outer.join("groups/empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(repositories_within(&empty, 3).is_empty());
+        assert_eq!(select_folder(&group, 1).discover_up_to(1), (vec![first.clone()], true));
+        assert_eq!(repositories_for(&last, 3)[0].canonicalize().unwrap(), last);
+        // No recursion into a worktree or an unrelated repository beside it.
+        git(&["init", "-q", "groups/selected/repo-2/nested"]);
+        git(&["init", "-q", "groups/selected/plain"]);
+        let alone = repositories_for(&first, 3);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].canonicalize().unwrap(), first);
+        assert_eq!(repositories_for(&group, 3), [first, last]);
+    }
+
     /// Issue #111: a folder inside a repository, not its top, that holds repositories of its own stands for those, as
     /// A folder with more repositories than one adds (#113): the first ones, in name order, and word that some were
     /// left out; none is said to be when they all fit.
@@ -2162,9 +2289,9 @@ worktree /w/gone\nHEAD 4d15\ndetached\nprunable gitdir file points to non-existe
             cmd(&at, ["init", "-q", "-b", "main"]).run().unwrap();
         }
         let names = |list: &[PathBuf]| list.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let (some, cut) = discover_up_to(&base, 2, 3);
+        let (some, cut) = select_folder(&base, 2).discover_up_to(3);
         assert_eq!((names(&some), cut), (vec!["svc-1".to_string(), "svc-2".into(), "svc-3".into()], true));
-        let (all, cut) = discover_up_to(&base, 2, 5);
+        let (all, cut) = select_folder(&base, 2).discover_up_to(5);
         assert_eq!((all.len(), cut), (5, false));
         assert_eq!(discover(&base, 2), (all, false));
     }
