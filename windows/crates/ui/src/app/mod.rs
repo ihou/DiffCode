@@ -20,6 +20,7 @@ pub mod file_details;
 pub mod file_tree;
 pub mod git_flow;
 pub mod git_graph;
+pub mod go_to_path;
 pub mod group_changes;
 pub mod history_actions;
 pub mod history_edit_actions;
@@ -96,6 +97,8 @@ pub enum Popup {
     QuickOpen,
     FindInPath,
     GoToLine,
+    /// ⌘⇧G / Ctrl+Shift+G: a path typed in, to go to it inside the project on screen.
+    GoToPath,
     /// The headings of the Markdown file on screen (#42).
     Outline,
     Keymap,
@@ -419,6 +422,8 @@ pub struct App {
     /// What reaches the AI service (#123); set at the first frame.
     pub ai_web: Option<ai_actions::AiWeb>,
     pub settings_open_section: usize,
+    /// The Go to Path field: the text typed, its matches and which one is picked.
+    pub go_to_path: go_to_path::GoToPath,
     pub quick_open: search::QuickOpen,
     pub find_in_path: search::FindInPath,
     pub git_graph: git_graph::GitGraph,
@@ -574,6 +579,7 @@ impl App {
             avatar_web: None,
             ai_web: None,
             settings_open_section: 0,
+            go_to_path: Default::default(),
             quick_open: Default::default(),
             find_in_path: Default::default(),
             git_graph: Default::default(),
@@ -2354,6 +2360,45 @@ impl App {
     }
 
     /// Alt+F1: select the file on screen in the tree, with its folders opened and scrolled into view.
+    pub fn open_go_to_path(&mut self) {
+        let Some(id) = self.selected else { return };
+        let Some(root) = self.project(id).map(|p| p.url.clone()) else { return };
+        self.go_to_path.open(&root);
+        self.present(Popup::GoToPath);
+    }
+
+    /// Return: takes the path typed in — or the row picked — as this project's, and goes there.
+    pub fn commit_go_to_path(&mut self) {
+        let Some(id) = self.selected else { return };
+        let Some(root) = self.project(id).map(|p| p.url.clone()) else { return };
+        let typed = self.go_to_path.target();
+        self.dismiss_popup(true);
+        match go_to_path::resolve(&root, &typed) {
+            Some((relative, is_dir)) => {
+                if is_dir {
+                    self.reveal_go_to_path(id, &relative);
+                } else {
+                    self.open_file(id, relative, None);
+                }
+            }
+            None => {
+                self.show_toast(l("That path is not in this project", "这个路径不在当前项目里"));
+            }
+        }
+    }
+
+    /// A folder the path names: its ancestors opened and itself picked in the tree.
+    fn reveal_go_to_path(&mut self, id: ProjectId, path: &str) {
+        if path.is_empty() {
+            if let Some(p) = self.project_mut(id) {
+                p.tree_selected_id = None;
+            }
+            self.focus_tree();
+            return;
+        }
+        self.locate(id, path);
+    }
+
     pub fn locate_in_tree(&mut self) {
         let Some(id) = self.selected else { return };
         let url = self.project(id).map(|p| p.url.clone());
@@ -3868,7 +3913,7 @@ mod tests {
         app.projects = vec![p];
         app.next_project_id = 2;
         app.selected = Some(1);
-        for _ in crate::patience() {
+        for _ in 0..300 {
             app.tick();
             app.drain_events();
             if app.projects[0].has_loaded && !app.projects[0].is_refreshing {
@@ -3908,7 +3953,7 @@ mod tests {
     #[test]
     fn several_rows_of_the_tree_go_together() {
         fn settle(app: &mut App, done: impl Fn(&App) -> bool) {
-            for _ in crate::patience() {
+            for _ in 0..1500 {
                 app.tick();
                 app.drain_events();
                 if done(app) {
@@ -4022,7 +4067,7 @@ mod tests {
     #[test]
     fn a_dropped_file_opens_in_its_repository_or_on_its_own() {
         fn settle(app: &mut App, done: impl Fn(&App) -> bool) {
-            for _ in crate::patience() {
+            for _ in 0..1500 {
                 app.tick();
                 app.drain_events();
                 if done(app) {
@@ -4143,7 +4188,7 @@ mod tests {
         use crate::core::text_editing::TextPosition;
 
         fn settle(app: &mut App) {
-            for _ in crate::patience() {
+            for _ in 0..1500 {
                 app.viewer.tick();
                 if !app.viewer.is_loading && app.viewer.document().is_some() {
                     return;
@@ -4177,7 +4222,7 @@ mod tests {
         app.projects = vec![p];
         app.next_project_id = 2;
         app.selected = Some(1);
-        for _ in crate::patience() {
+        for _ in 0..300 {
             app.tick();
             app.drain_events();
             if app.projects[0].has_loaded && !app.projects[0].is_refreshing {

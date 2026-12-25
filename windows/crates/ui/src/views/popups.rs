@@ -51,6 +51,7 @@ pub fn popups(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn
                 }
                 let width = match popup {
                     Popup::QuickOpen => 660.0,
+                    Popup::GoToPath => 620.0,
                     Popup::FindInPath => 900.0,
                     Popup::GoToLine => 320.0,
                     Popup::Outline => 480.0,
@@ -63,6 +64,7 @@ pub fn popups(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn
                 let room = Rect::new((bounds.w - w) / 2.0, top, w, (bounds.h - top - 24.0).max(100.0));
                 match popup {
                     Popup::QuickOpen => quick_open(app, ui, platform, room),
+                    Popup::GoToPath => go_to_path(app, ui, platform, room),
                     Popup::FindInPath => find_in_path(app, ui, platform, room),
                     Popup::GoToLine => go_to_line(app, ui, platform, room),
                     Popup::Outline => outline(app, ui, platform, room),
@@ -131,6 +133,106 @@ fn header_field(ui: &mut Ui, platform: &mut dyn Platform, field: &mut TextField,
 }
 
 // MARK: - Search Everywhere / Go to File
+
+
+/// ⌘⇧G / Ctrl+Shift+G: a path typed in, the folders it could mean below it, Return going there.
+fn go_to_path(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rect) {
+    let t = ui.theme;
+    let header_h = t.s(50.0);
+    let row_h = t.s(24.0);
+    let pad = t.s(6.0);
+    let n = app.go_to_path.matches.len().min(8);
+    let list_h = if n == 0 { 0.0 } else { n as f32 * row_h + pad * 2.0 };
+    let rect = Rect::new(room.x, room.y, room.w, (header_h + 1.0 + list_h).min(room.h)).snapped(ui.painter.scale());
+    panel(ui, rect);
+
+    // The keys the field leaves to the list.
+    if ui.has_focus(ids::popup_field()) {
+        if let Some((key, mods)) = ui.key() {
+            let handled = match key {
+                Key::Down if mods.none() => {
+                    app.go_to_path.move_pick(1);
+                    true
+                }
+                Key::Up if mods.none() => {
+                    app.go_to_path.move_pick(-1);
+                    true
+                }
+                Key::Tab => {
+                    if let Some(root) = app.selected.and_then(|id| app.project(id)).map(|p| p.url.clone()) {
+                        app.go_to_path.complete(&root);
+                    }
+                    true
+                }
+                Key::Enter => {
+                    app.commit_go_to_path();
+                    true
+                }
+                Key::Escape => {
+                    app.dismiss_popup(true);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                ui.consume();
+            }
+        }
+    }
+
+    let header = Rect::new(rect.x, rect.y, rect.w, header_h);
+    let cy = header.center().y;
+    let icon = t.s(15.0);
+    ui.icon(Icon::Folder, Rect::new(header.x + t.s(16.0), cy - icon / 2.0, icon, icon), t.text2);
+    let fx = header.x + t.s(16.0) + icon + t.s(10.0);
+    let field_rect = Rect::new(fx, cy - t.s(12.0), header.right() - t.s(16.0) - fx, t.s(24.0));
+    let outcome = header_field(ui, platform, &mut app.go_to_path.field, field_rect,
+                               &l("Path in this project — Tab completes, Return goes", "当前项目里的路径 — Tab 补全，回车跳转"), 15.0);
+    match outcome {
+        FieldOutcome::Changed => {
+            if let Some(root) = app.selected.and_then(|id| app.project(id)).map(|p| p.url.clone()) {
+                app.go_to_path.refresh(&root);
+            }
+        }
+        FieldOutcome::Submit => {
+            app.commit_go_to_path();
+            return;
+        }
+        FieldOutcome::Cancel => {
+            app.dismiss_popup(true);
+            return;
+        }
+        _ => {}
+    }
+
+    if n == 0 {
+        return;
+    }
+    ui.hline(rect.x, header.bottom(), rect.w, t.hairline);
+    for (i, name) in app.go_to_path.matches.iter().take(8).enumerate() {
+        let row = Rect::new(rect.x, header.bottom() + 1.0 + pad + i as f32 * row_h, rect.w, row_h);
+        let picked = i == app.go_to_path.picked;
+        if picked {
+            ui.round(row.inset_xy(t.s(6.0), 0.0), t.s(5.0), t.accent.alpha(if t.dark { 0.16 } else { 0.10 }));
+        }
+        let s_icon = t.s(11.0);
+        let folder = name.ends_with('/');
+        ui.icon(if folder { Icon::Folder } else { Icon::Document },
+                Rect::new(row.x + t.s(16.0), row.center().y - s_icon / 2.0, s_icon, s_icon), t.text3);
+        ui.label_with(Rect::new(row.x + t.s(34.0), row.y, row.w - t.s(48.0), row.h),
+                      name, t.font(12.0), if picked { t.text } else { t.text2 }, Align::Left, Overflow::EllipsisMiddle);
+        let hit = ui.interact(Id::new("go-to-path-row").with(i), row);
+        if hit.clicked {
+            app.go_to_path.field.set_text(name);
+            let root = app.selected.and_then(|id| app.project(id)).map(|p| p.url.clone());
+            if let Some(root) = root {
+                app.go_to_path.refresh(&root);
+            }
+            app.commit_go_to_path();
+            return;
+        }
+    }
+}
 
 fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rect) {
     let t = ui.theme;

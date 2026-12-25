@@ -447,6 +447,8 @@ final class Project: Identifiable {
     @ObservationIgnored var needsRefreshWhenVisible = false
     /// The tree lists ignored files too (Show Ignored Files).
     @ObservationIgnored var showsIgnored = false
+    /// A path to scroll to once the tree has listed again: ignored files only join the listing after the switch is on.
+    @ObservationIgnored var pendingRevealPath: String?
     /// The staging-area mode (#35): the list is the index's two halves, a tick stages, and Commit takes the index.
     var usesStagingArea = false
     /// When the project last changed, in seconds since 1970: the commit checked out was made, or a file not committed yet
@@ -1182,8 +1184,16 @@ final class Project: Identifiable {
             }
             self.isLoadingTree = false
             self.treeTask = nil
-            // A file located before the tree existed can only be scrolled to now.
+            // A file located before the tree existed can only be scrolled to now — and so can one whose folder only
+            // joined the listing on this pass (an ignored file, once ignored files are shown).
             if first, self.treeSelectedID != nil { self.treeRevealToken += 1 }
+            if let pending = self.pendingRevealPath, self.treeIndex?.paths.contains(pending) == true {
+                for directory in FileTree.ancestors(of: pending) { self.treeExpanded.insert(directory) }
+                self.treeSelectedID = TreeRow.fileID(pending)
+                self.treeRevealToken += 1
+                self.treeFlashID = TreeRow.fileID(pending)
+                self.pendingRevealPath = nil
+            }
             if self.treeReloadQueued {
                 self.treeReloadQueued = false
                 self.loadTree()

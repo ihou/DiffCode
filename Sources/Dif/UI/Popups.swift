@@ -35,6 +35,7 @@ struct PopupLayer: View {
                     case .quickOpen: QuickOpenView().frame(width: UI.s(660))
                     case .findInPath: FindInPathView().frame(width: UI.s(900), height: 640)
                     case .goToLine: GoToLineView().frame(width: UI.s(320))
+                    case .goToPath: GoToPathView().frame(width: UI.s(620))
                     case .outline: OutlineView().frame(width: UI.s(480))
                     case .keymap: KeymapView().frame(width: UI.s(720))
                     case .settings: SettingsView().frame(width: UI.s(660))
@@ -663,6 +664,135 @@ struct GoToLineView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: UI.s(48))
+    }
+}
+
+
+// MARK: - Go to path
+
+/// Finder's ⌘⇧G for the project on screen: a path typed in, Tab stepping through the folders below it, Return taking
+/// the folder into the tree or the file into the viewer. `~` is the home folder, and a relative path starts at the
+/// project's own folder; anything outside the project is refused, since that is the scope this was asked for.
+struct GoToPathView: View {
+    @Environment(AppStore.self) private var store
+    @State private var text = ""
+    @State private var picked = 0
+
+    var body: some View {
+        let matches = completions
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.turn.down.right").font(.ui(size: 14, weight: .medium)).foregroundStyle(Color.difText2)
+                SearchField(text: $text, placeholder: L("Path in this project", "当前项目里的路径"),
+                            font: .systemFont(ofSize: 15 * UI.scale),
+                            focusToken: 1,
+                            onMove: { move($0, in: matches.count) },
+                            onSubmit: { submit(matches) },
+                            onCancel: { store.dismissPopup() },
+                            onTab: { backwards in complete(matches, backwards: backwards) })
+                    .onAppear { if let root = project?.url { entries = scan(root) } }
+                    .onChange(of: text) { _, _ in picked = 0 }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: UI.s(44))
+            if !matches.isEmpty {
+                Divider().overlay(Color.difHairline)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(matches.prefix(8).enumerated()), id: \.offset) { index, match in
+                        HStack(spacing: 8) {
+                            Image(systemName: match.hasSuffix("/") ? "folder" : "doc.text")
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                            Text(match)
+                                .font(.ui(size: 12))
+                                .foregroundStyle(index == picked ? Color.difText : Color.difText2)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: UI.s(22))
+                        .background(index == picked ? Color.difAccent.opacity(0.16) : Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.dismissPopup(restoreFocus: false); store.goToPath(match) }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    // MARK: What the project holds
+
+    private var project: Project? { store.currentProject }
+
+    /// Every path in the project, read once as the field opens: a keystroke filters this, it does not walk the disk.
+    @State private var entries: [String] = []
+
+    /// What the typed text matches, anywhere in the project — not only in the folder it names: `target` finds
+    /// `linksight-ws-dao/target/` as well as `target/`.
+    private var completions: [String] {
+        if entries.isEmpty { return [] }
+        let typed = text.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !typed.isEmpty else { return Array(entries.prefix(200)) }
+        var prefix: [String] = []
+        var elsewhere: [String] = []
+        for entry in entries {
+            let lower = entry.lowercased()
+            let name = lower.hasSuffix("/") ? String(lower.dropLast()).split(separator: "/").last.map(String.init) ?? "" : lower.split(separator: "/").last.map(String.init) ?? ""
+            if lower.hasPrefix(typed) || name.hasPrefix(typed) {
+                prefix.append(entry)
+            } else if lower.contains(typed) {
+                elsewhere.append(entry)
+            }
+        }
+        // Shallow first: `target/` before `a/b/c/target/`.
+        let byDepth = { (a: String, b: String) in
+            let da = a.filter { $0 == "/" }.count, db = b.filter { $0 == "/" }.count
+            return da == db ? a.lowercased() < b.lowercased() : da < db
+        }
+        prefix.sort(by: byDepth)
+        elsewhere.sort(by: byDepth)
+        return Array((prefix + elsewhere).prefix(200))
+    }
+
+    /// Reads the project once: every file and folder below it, folders ending with `/`.
+    private func scan(_ root: URL) -> [String] {
+        var out: [String] = []
+        let limit = 20_000
+        let rootPath = root.standardizedFileURL.path
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                             options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return out }
+        for case let url as URL in enumerator {
+            if out.count >= limit { break }
+            if url.lastPathComponent == ".git" { enumerator.skipDescendants(); continue }
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            let relative = String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1))
+            out.append(relative + (isDirectory ? "/" : ""))
+        }
+        return out
+    }
+
+    private func move(_ delta: Int, in count: Int) {
+        guard count > 0 else { return }
+        picked = min(max(picked + delta, 0), count - 1)
+    }
+
+    /// Tab: the longest beginning all the matches share, then into it if it is a folder.
+    private func complete(_ matches: [String], backwards: Bool) {
+        guard !matches.isEmpty else { return }
+        let common = matches.reduce(matches[0]) { shared, next in String(shared.commonPrefix(with: next)) }
+        if matches.count == 1, common.hasSuffix("/") {
+            text = matches[0]
+        } else if !common.isEmpty {
+            text = common
+        }
+        picked = 0
+    }
+
+    private func submit(_ matches: [String]) {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        let target = matches.indices.contains(picked) && picked > 0 ? matches[picked] : typed
+        store.dismissPopup(restoreFocus: false)
+        store.goToPath(target)
     }
 }
 
@@ -1465,8 +1595,8 @@ struct SettingsView: View {
             if CommandLineTool.script != nil {
                 VStack(alignment: .trailing, spacing: 6) {
                     row(L("Command line", "命令行")) { commandLineControl }
-                    Text(L("In a terminal, diffcode [folder] opens the folder's repositories in a window of their own; diffcode a b compares two files or folders",
-                           "在终端中输入 diffcode [文件夹]，在单独的窗口中打开其中的仓库；diffcode A B 比较两个文件或文件夹"))
+                    Text(L("diffcode [folder] in a terminal opens the folder's repositories in a window of their own",
+                           "在终端中输入 diffcode [文件夹]，在单独的窗口中打开其中的仓库"))
                         .font(.ui(size: 11.5))
                         .foregroundStyle(Color.difText3)
                 }

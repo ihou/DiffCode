@@ -294,10 +294,13 @@ extension AppStore {
         }
     }
 
-    /// Picks a file in the tree, its folders opened. One outside the folder the project is narrowed to is a click away.
+    /// Picks a file in the tree, its folders opened. One outside the folder the project is narrowed to is a click away;
+    /// one git ignores is found once the tree is told to list ignored files, which is what revealIncludingIgnored does.
     func locate(_ path: String, in project: Project) {
         if project.revealInTree(path, flash: true) {
             focusTree()
+        } else if revealIncludingIgnored(path, in: project, flash: true) {
+            if project.treeSelectedID == TreeRow.fileID(path) { focusTree() }
         } else if let folder = project.onlyFolder, !OneFolder.holds(folder, path), project.treeIndex?.paths.contains(path) != false {
             showToast(L("This file is outside \(folder)", "这个文件在 \(folder) 之外"),
                       action: ToastAction(title: L("Show Whole Repository", "显示整个仓库")) { [weak self, weak project] in

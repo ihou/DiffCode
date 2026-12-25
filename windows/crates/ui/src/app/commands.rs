@@ -363,6 +363,8 @@ pub fn default_commands(app: &App) -> Vec<Command> {
             .key(Char('a'), CTRL_SHIFT),
         Command::new("nav.recent", l("Recent Files", "最近的文件"), Icon::History, Navigate, |a| a.show_quick_open(QuickOpenMode::Recent))
             .key(Char('e'), CTRL),
+        Command::new("file.goToPath", l("Go to Path…", "前往路径…"), Icon::Folder, Navigate, |a| a.open_go_to_path())
+            .key(Char('g'), CTRL_SHIFT),
         Command::new("nav.line", l("Go to Line…", "跳转到行…"), Icon::ArrowRight, Navigate, |a| a.show_go_to_line()).key(Char('g'), CTRL),
         Command::new("nav.outline", l("Markdown Outline…", "Markdown 大纲…"), Icon::TextBulletListTree, Navigate, |a| a.show_outline()).key(F(12), CTRL),
         Command::new("nav.find", l("Find in File…", "在文件中查找…"), Icon::Search, Navigate, |a| a.show_find()).key(Char('f'), CTRL),
