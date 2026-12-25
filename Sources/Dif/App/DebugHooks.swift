@@ -287,6 +287,24 @@ enum DebugHooks {
         case "folderpick":
             // "folderpick:path": the file's row, as a click on it.
             store.folders?.selectedID = ChangeRow.fileID(argument)
+        case "folderpicks":
+            // "folderpicks:path|path": several rows, as ⌘-clicks on them.
+            let ids = argument.split(separator: "|").map { ChangeRow.fileID(String($0)) }
+            store.folders?.select(ids.first)
+            store.folders?.pickedIDs = Set(ids)
+        case "overwrite":
+            // "overwrite:right": the menu's Replace Right with Left… for the rows picked, or of two files (#201).
+            let to: Side = argument == "left" ? .left : .right
+            if let folders = store.folders {
+                let menu = NSMenu()
+                store.addOverwriteItems(to: menu, folders.files(under: folders.selectedID ?? ""))
+                if let item = menu.items.first(where: { $0.title.contains(to == .right ? L("Right with", "覆盖右侧") : L("Left with", "覆盖左侧")) || menu.items.count == 1 }) {
+                    _ = item.target?.perform(item.action, with: item)
+                }
+            } else {
+                store.askToOverwriteFile(to)
+            }
+        case "overwritestop": store.stopOverwriting()
         case "folderignored": store.toggleIgnoredInFolders()
         case "folderstate":
             let folders = store.folders, outcome = folders?.outcome

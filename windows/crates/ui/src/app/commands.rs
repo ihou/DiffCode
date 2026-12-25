@@ -682,13 +682,15 @@ pub fn handle_shortcuts(app: &mut App, ui: &mut Ui) {
     let in_text = ui.focus_is_text();
     let in_editor = app.viewer_has_focus() && app.viewer.canvas.editor.is_some();
     match (key, mods) {
-        // In text, Ctrl+Z is the text's own; in the editor, its undo first, then the last rollback or delete.
+        // In text, Ctrl+Z is the text's own; in the editor, its undo first, then the last rollback or delete. Of two files
+        // compared the one just replaced comes back first.
         (Key::Char('z'), CTRL) => {
-            if in_text || (in_editor && app.viewer.canvas.can_undo()) {
+            let undoes_overwriting = app.undoes_overwriting();
+            if in_text || (in_editor && !undoes_overwriting && app.viewer.canvas.can_undo()) {
                 return;
             }
             ui.consume();
-            if app.is_comparison_window() {
+            if app.compares_texts() && !undoes_overwriting {
                 return;
             }
             app.undo_in_context();

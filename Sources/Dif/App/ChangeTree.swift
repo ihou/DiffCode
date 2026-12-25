@@ -94,10 +94,24 @@ enum ChangeTree {
 
     /// The rows of two folders compared (#146): what differs, then what only one of them has.
     static func sideRows(changes: [FileChange], flat: Bool, collapsed: Set<String>, filter: String) -> [ChangeRow] {
-        let needle = needle(filter)
-        let visible = needle.isEmpty ? changes : changes.filter { passes($0, needle, from: "") }
+        let visible = passing(changes, filter)
         let groups = [("differ", L("Different", "内容不同")), ("left", L("Only on the Left", "只在左侧")), ("right", L("Only on the Right", "只在右侧"))]
-        return grouped(visible, groups, flat: flat, collapsed: collapsed, from: "") { $0.kind == .deleted ? "left" : $0.kind == .added ? "right" : "differ" }
+        return grouped(visible, groups, flat: flat, collapsed: collapsed, from: "", by: side(of:))
+    }
+
+    private static func passing(_ changes: [FileChange], _ filter: String) -> [FileChange] {
+        let needle = needle(filter)
+        return needle.isEmpty ? changes : changes.filter { passes($0, needle, from: "") }
+    }
+
+    private static func side(of change: FileChange) -> String {
+        change.kind == .deleted ? "left" : change.kind == .added ? "right" : "differ"
+    }
+
+    /// `files(for:in:)`, of the rows of `sideRows`: what the filter leaves out is not under them.
+    static func sideFiles(for ids: Set<String>, in changes: [FileChange], filter: String) -> [FileChange] {
+        let rows = RowSet(ids)
+        return passing(changes, filter).filter { rows.holds($0, in: side(of: $0)) }
     }
 
     private static func grouped(_ visible: [FileChange], _ groups: [(String, String)], flat: Bool, collapsed: Set<String>,
@@ -207,10 +221,12 @@ enum ChangeTree {
             }
         }
 
-        func holds(_ change: FileChange) -> Bool {
+        func holds(_ change: FileChange) -> Bool { holds(change, in: ChangeTree.group(of: change)) }
+
+        /// `holds`, in a list that has the change under `group`.
+        func holds(_ change: FileChange, in group: String) -> Bool {
             if (change.stage == .staged ? staged : others).contains(change.path) { return true }
             // "c" is the single, unsplit group of a commit's file list.
-            let group = group(of: change)
             if groups.contains(group) { return true }
             return folders.contains { ($0.group == group || $0.group == "c") && change.path.hasPrefix($0.prefix) }
         }

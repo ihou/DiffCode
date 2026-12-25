@@ -42,6 +42,7 @@ pub mod commit_places;
 pub mod annotations;
 pub mod compared_files;
 pub mod folder_comparison;
+pub mod overwriting;
 pub mod fuzzy;
 pub mod code_blocks;
 pub mod watcher;

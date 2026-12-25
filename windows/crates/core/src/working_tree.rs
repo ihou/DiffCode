@@ -357,6 +357,19 @@ pub(crate) fn copy_file(source: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Marks the file at `path` as changed now, also one that may not be written to. A copy can have the old modification
+/// time, and build tools need to see that the file changed.
+pub(crate) fn touch(path: &Path) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x100); // FILE_WRITE_ATTRIBUTES
+    #[cfg(not(windows))]
+    options.read(true);
+    if let Ok(file) = options.open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
 // MARK: - Rollback
 
 /// Puts `changes` back to what HEAD has. Files HEAD does not have (added, never committed) are taken
@@ -725,7 +738,7 @@ fn make_folder(path: &str, root: &Path) -> Result<()> {
 }
 
 /// Removes the folders at `paths`, in that order, where they are empty; leaves the others.
-fn remove_empty_folders(paths: &[String], root: &Path) {
+pub(crate) fn remove_empty_folders(paths: &[String], root: &Path) {
     if paths.is_empty() {
         return;
     }
@@ -798,45 +811,7 @@ pub fn undo(record: &Record) -> (Vec<(String, Option<Stamp>)>, usize) {
             skipped += 1;
             continue;
         }
-        let outcome = (|| -> std::io::Result<bool> {
-            match &entry.backup {
-                Some(Backup::Recycled(None)) => Ok(false),
-                Some(Backup::Aside(_)) => Ok(false),
-                Some(Backup::Moved(place)) => {
-                    if stamp(place).is_none() {
-                        return Ok(false);
-                    }
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::rename(place, &path)?;
-                    Ok(true)
-                }
-                Some(Backup::Recycled(Some(item))) => {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    Ok(recycle::restore(item, &path) && stamp(&path).is_some())
-                }
-                backup => {
-                    if entry.after.is_some() {
-                        std::fs::remove_file(&path)?;
-                    }
-                    if let Some(Backup::Copy(copy)) = backup {
-                        if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        copy_file(copy, &path)?;
-                        // A copy keeps the old modification time; build tools need to see that the file changed.
-                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                            let _ = f.set_modified(SystemTime::now());
-                        }
-                    }
-                    Ok(true)
-                }
-            }
-        })();
-        match outcome {
+        match bring_back(entry, &path) {
             Ok(true) => restored.push((entry.path.clone(), stamp(&path))),
             _ => skipped += 1,
         }
@@ -877,6 +852,50 @@ pub fn undo(record: &Record) -> (Vec<(String, Option<Stamp>)>, usize) {
     (restored, skipped)
 }
 
+/// Puts back what `entry` kept. What the operation left at `path` steps aside for it, and returns when that fails.
+fn bring_back(entry: &Entry, path: &Path) -> std::io::Result<bool> {
+    let aside = path.with_file_name(format!(".diffcode-{}", diff::unique_name()));
+    if entry.after.is_some() {
+        std::fs::rename(path, &aside)?;
+    }
+    let outcome = put_back(entry, path);
+    if entry.after.is_some() {
+        if matches!(outcome, Ok(true)) {
+            let _ = std::fs::remove_file(&aside);
+        } else {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&aside, path)?;
+        }
+    }
+    outcome
+}
+
+/// Puts back what `entry` kept at `path`, where nothing is; false when it cannot be found any more.
+fn put_back(entry: &Entry, path: &Path) -> std::io::Result<bool> {
+    let place = match &entry.backup {
+        None => return Ok(true),
+        Some(Backup::Recycled(None) | Backup::Aside(_)) => return Ok(false),
+        Some(Backup::Moved(place)) if stamp(place).is_none() => return Ok(false),
+        Some(place) => place,
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match place {
+        Backup::Moved(place) => std::fs::rename(place, path)?,
+        Backup::Recycled(Some(item)) => {
+            recycle::restore(item, path);
+            return Ok(stamp(path).is_some());
+        }
+        Backup::Copy(copy) => {
+            copy_file(copy, path)?;
+            touch(path);
+        }
+        Backup::Recycled(None) | Backup::Aside(_) => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// The system's Recycle Bin. On Windows the real one, with restore; elsewhere (the development harness) a folder
 /// in the scratch directory standing in for it.
 pub mod recycle {
@@ -902,33 +921,165 @@ pub mod recycle {
         p.to_string_lossy().into_owned()
     }
 
+    /// What it takes to find something again that was moved to the bin.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[derive(Clone, Debug)]
+    pub struct Thrown {
+        key: String,
+        stamp: Option<super::Stamp>,
+        /// Seconds since 1970.
+        at: i64,
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    impl Thrown {
+        /// What is at `path` before it goes. The bin remembers the full path; the one given may go through a short (8.3)
+        /// name such as C:\Users\RUNNER~1 or a symbolic link, so it is resolved while the file is still there. A link that
+        /// goes to the bin is not where it leads.
+        fn of(path: &Path) -> Self {
+            let full = match (path.is_symlink(), path.parent(), path.file_name()) {
+                (true, Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|p| p.join(name)),
+                _ => std::fs::canonicalize(path),
+            };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            Thrown { key: key(&full.unwrap_or_else(|_| path.to_path_buf())), stamp: super::stamp(path), at: now }
+        }
+
+        /// Whether `item`, of the same path, is it rather than an earlier file.
+        fn is(&self, item: &trash::TrashItem) -> bool {
+            #[cfg(windows)]
+            let place = PathBuf::from(&item.id);
+            // The bin's note about the file is what is listed there.
+            #[cfg(not(windows))]
+            let place = {
+                let note = Path::new(&item.id);
+                let bin = note.parent().and_then(Path::parent).unwrap_or(note);
+                bin.join("files").join(note.file_stem().unwrap_or_default())
+            };
+            let there = super::stamp(&place);
+            // On another disk it is a copy, with a time of its own.
+            let was_just_thrown = (item.time_deleted - self.at).abs() <= 2 && there.map(|s| s.size) == self.stamp.map(|s| s.size);
+            there.is_some() && (there == self.stamp || was_just_thrown)
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[derive(Clone, Debug)]
+    pub struct Thrown(PathBuf);
+
+    /// Whether the drive `path` is on has no bin: one on the network, where Windows deletes at once what is to go there
+    /// and does not say so.
+    pub fn is_missing(path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            const DRIVE_REMOTE: u32 = 4;
+            let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+            match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+                    // SAFETY: the root ends in a zero, and is only read during the call.
+                    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+                }
+                _ => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// Moves what is at `path` to the Recycle Bin (the Trash on Linux); an error when it was not moved, as when another
+    /// program has it open.
+    pub fn throw(path: &Path) -> Result<Thrown, String> {
+        #[cfg(test)]
+        match BIN.get() {
+            Bin::Works => {}
+            Bin::IsMissing => return Err("no bin here".into()),
+            Bin::DeletesAtOnce => {
+                #[cfg(any(windows, target_os = "linux"))]
+                let thrown = Thrown::of(path);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                let thrown = Thrown(path.join("nowhere"));
+                std::fs::remove_file(path).unwrap();
+                return Ok(thrown);
+            }
+        }
+        move_there(path)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn move_there(path: &Path) -> Result<Thrown, String> {
+        let thrown = Thrown::of(path);
+        trash::delete(path).map_err(|e| e.to_string())?;
+        Ok(thrown)
+    }
+
+    /// The items to restore what was thrown away from; None for what the bin does not have, as a drive can delete at once
+    /// what was to go there. `surely`: nor for one that may be an earlier file of that path. Lists all of the bin, which
+    /// takes a while when it is full.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn find(thrown: &[Option<&Thrown>], surely: bool) -> Vec<Option<Item>> {
+        let mut candidates: std::collections::HashMap<&str, Vec<trash::TrashItem>> = thrown.iter().flatten().map(|t| (t.key.as_str(), Vec::new())).collect();
+        if !candidates.is_empty() {
+            for item in trash::os_limited::list().unwrap_or_default() {
+                if let Some(items) = candidates.get_mut(key(&item.original_path()).as_str()) {
+                    items.push(item);
+                }
+            }
+        }
+        let found = |t: &Thrown| {
+            let items = &candidates[t.key.as_str()];
+            let latest = || items.iter().max_by_key(|item| item.time_deleted).filter(|_| !surely);
+            items.iter().find(|item| t.is(item)).or_else(latest).cloned().map(Item)
+        };
+        thrown.iter().map(|t| t.and_then(found)).collect()
+    }
+
     /// Moves each path to the Recycle Bin (the Trash on Linux). Per path: the item to restore it from (None when it
     /// was recycled but cannot be found there again, so it cannot be undone), or an error when it was not moved.
-    #[cfg(any(windows, target_os = "linux"))]
     pub fn delete(paths: &[PathBuf]) -> Vec<Result<Option<Item>, String>> {
-        // The bin remembers the full path; the one given may go through a short (8.3) name such as
-        // C:\Users\RUNNER~1 or a symbolic link, so it is resolved while the file is still there.
-        let wanted: Vec<String> = paths.iter().map(|p| key(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect();
-        let results: Vec<Result<(), String>> =
-            paths.iter().map(|p| trash::delete(p).map_err(|e| e.to_string())).collect();
-        if results.iter().all(|r| r.is_err()) {
-            return results.into_iter().map(|r| r.map(|_| None)).collect();
+        let thrown: Vec<Result<Thrown, String>> = paths.iter().map(|path| throw(path)).collect();
+        let found = find(&thrown.iter().map(|t| t.as_ref().ok()).collect::<Vec<_>>(), false);
+        thrown.into_iter().zip(found).map(|(thrown, item)| thrown.map(|_| item)).collect()
+    }
+
+    /// How the bin of a test's drive is.
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub enum Bin {
+        Works,
+        IsMissing,
+        /// Says that the file went there.
+        DeletesAtOnce,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static BIN: std::cell::Cell<Bin> = const { std::cell::Cell::new(Bin::Works) };
+    }
+
+    #[cfg(test)]
+    pub fn with_bin<T>(bin: Bin, work: impl FnOnce() -> T) -> T {
+        BIN.set(bin);
+        let out = work();
+        BIN.set(Bin::Works);
+        out
+    }
+
+    /// Takes what a test threw away out of the bin again, which is the real one.
+    #[cfg(test)]
+    pub fn forget(record: &super::Record) {
+        #[cfg(any(windows, target_os = "linux"))]
+        for entry in &record.entries {
+            if let Some(super::Backup::Recycled(Some(item))) = &entry.backup {
+                let _ = trash::os_limited::purge_all([item.0.clone()]);
+            }
         }
-        let listed = trash::os_limited::list().unwrap_or_default();
-        wanted
-            .into_iter()
-            .zip(results)
-            .map(|(wanted, r)| {
-                r.map(|_| {
-                    listed
-                        .iter()
-                        .filter(|item| key(&item.original_path()) == wanted)
-                        .max_by_key(|item| item.time_deleted)
-                        .cloned()
-                        .map(Item)
-                })
-            })
-            .collect()
+        record.discard();
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -938,18 +1089,17 @@ pub mod recycle {
 
     /// The Mac harness has no bin to use: a folder in the scratch directory stands in for it, for this run only.
     #[cfg(not(any(windows, target_os = "linux")))]
-    pub fn delete(paths: &[PathBuf]) -> Vec<Result<Option<Item>, String>> {
-        let bin = crate::diff::scratch_directory().join("recycle");
-        paths
-            .iter()
-            .map(|path| {
-                let place = bin.join(crate::diff::unique_name());
-                std::fs::create_dir_all(&place).map_err(|e| e.to_string())?;
-                let target = place.join(path.file_name().unwrap_or_default());
-                std::fs::rename(path, &target).map_err(|e| e.to_string())?;
-                Ok(Some(Item(target)))
-            })
-            .collect()
+    fn move_there(path: &Path) -> Result<Thrown, String> {
+        let place = crate::diff::scratch_directory().join("recycle").join(crate::diff::unique_name());
+        std::fs::create_dir_all(&place).map_err(|e| e.to_string())?;
+        let target = place.join(path.file_name().unwrap_or_default());
+        std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+        Ok(Thrown(target))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub fn find(thrown: &[Option<&Thrown>], _surely: bool) -> Vec<Option<Item>> {
+        thrown.iter().map(|t| t.filter(|t| super::stamp(&t.0).is_some()).map(|t| Item(t.0.clone()))).collect()
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1076,6 +1226,25 @@ pub(crate) mod tests {
         let (_, skipped) = undo(&record);
         assert_eq!(skipped, 0);
         assert_eq!(std::fs::read_to_string(root.join("sub/new.txt")).unwrap(), "n\n");
+    }
+
+    /// What the bin has of a path may be an earlier file, when the drive deleted the last one at once.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_earlier_file_in_the_bin_is_not_taken_for_the_last_one() {
+        use recycle::{find, throw, with_bin, Bin};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "the first").unwrap();
+        let first = throw(&file).unwrap();
+        std::fs::write(&file, "the second one").unwrap();
+        let second = with_bin(Bin::DeletesAtOnce, || throw(&file).unwrap());
+        let found = find(&[Some(&first), Some(&second), None], true);
+        assert!(matches!(&found[..], [Some(_), None, None]), "{found:?}");
+        assert!(find(&[Some(&second)], false)[0].is_some());
+        // Not left in the bin.
+        assert!(recycle::restore(found[0].as_ref().unwrap(), &file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the first");
     }
 
     #[test]

@@ -40,8 +40,8 @@ extension AppStore {
         let shown = viewer.comparedURLs.map(ComparedFiles.label)
         let texts = sides ?? (shown.count == 2 ? shown : UserDefaults.standard.stringArray(forKey: Self.comparedFilesKey) ?? [])
         var request = DialogRequest(style: .info, symbol: "doc.on.doc", title: L("Compare Files", "比较文件"),
-                                    message: L("Files on this Mac, or on a server you reach over SSH, written as for scp: me@server:/etc/nginx/nginx.conf. They are only looked at, never changed.",
-                                               "这台 Mac 上的文件，或通过 SSH 连接的服务器上的文件，写法和 scp 一样：me@server:/etc/nginx/nginx.conf。只看，不会修改。"),
+                                    message: L("Files on this Mac, or on a server you reach over SSH, written as for scp: me@server:/etc/nginx/nginx.conf. Comparing changes neither.",
+                                               "这台 Mac 上的文件，或通过 SSH 连接的服务器上的文件，写法和 scp 一样：me@server:/etc/nginx/nginx.conf。比较不会改动文件。"),
                                     confirmTitle: L("Compare", "比较"))
         let picks = L("Choose a file, or both at once.", "选择一个文件，或一次选中两个。")
         request.input = .init(placeholder: L("Path, or me@server:/path", "文件路径，或 me@server:/路径"), text: texts.first ?? "",
@@ -246,6 +246,7 @@ extension AppStore {
         add(L("Open File on This Side…", "在这一侧打开文件…")) { [weak self] in self?.chooseComparedFile() }
         add(L("Swap Sides", "交换两侧"), enabled: viewer.hasTexts) { [weak self] in self?.swapTexts() }
         add(L("Clear Both Sides", "清空两侧"), enabled: viewer.hasTexts) { [weak self] in self?.clearTexts() }
+        addOverwriteFileItems(to: menu)
         return menu
     }
 }

@@ -19,6 +19,8 @@ final class FolderComparisonModel {
     var collapsed: Set<String> = []
     var filter = ""
     var selectedID: String?
+    /// Every row picked, for what is done with several files at once.
+    var pickedIDs: Set<String> = []
     var listWidth = 320.0
     @ObservationIgnored fileprivate var task: Task<Void, Never>?
 
@@ -35,6 +37,37 @@ final class FolderComparisonModel {
         guard let selectedID, selectedID.hasPrefix("f:") else { return nil }
         let path = ChangeRow.path(ofFileID: selectedID)
         return outcome?.changes.first { $0.path == path }
+    }
+
+    /// Picks one row, and no other.
+    func select(_ id: String?) {
+        pickedIDs = id.map { [$0] } ?? []
+        selectedID = id
+    }
+
+    /// The files that what is done with a row is for: those under it, or under every row picked when it is one of them.
+    func files(under row: String) -> [FileChange] {
+        ChangeTree.sideFiles(for: pickedIDs.contains(row) ? pickedIDs : [row], in: outcome?.changes ?? [], filter: filter)
+    }
+
+    /// The files of the list in its order, those folded away too.
+    func files(flat: Bool) -> [FileChange] {
+        ChangeTree.sideRows(changes: outcome?.changes ?? [], flat: flat, collapsed: [], filter: filter).compactMap(\.file)
+    }
+
+    /// Takes files out that are the same on both sides now. The one picked makes way for the next.
+    func takeOut(_ paths: Set<String>, flat: Bool) {
+        guard var outcome else { return }
+        if selectedChange.map({ paths.contains($0.path) }) ?? true {
+            let files = files(flat: flat)
+            let last = files.lastIndex { paths.contains($0.path) } ?? 0
+            let next = files[last...].first { !paths.contains($0.path) } ?? files[..<last].last { !paths.contains($0.path) }
+            select(next.map { ChangeRow.fileID($0) })
+        }
+        let before = outcome.changes.count
+        outcome.changes.removeAll { paths.contains($0.path) }
+        outcome.same += before - outcome.changes.count
+        self.outcome = outcome
     }
 }
 
@@ -104,7 +137,7 @@ extension AppStore {
         folders.outcome = nil
         folders.collapsed = []
         folders.filter = ""
-        folders.selectedID = nil
+        folders.select(nil)
         viewer.clear()
         compareFolders()
     }
@@ -135,7 +168,7 @@ extension AppStore {
             folders.progress = nil
             folders.outcome = outcome
             if folders.selectedChange == nil {
-                folders.selectedID = self.folderFiles(folders).first.map { ChangeRow.fileID($0) }
+                folders.select(folders.files(flat: self.settings.flatList).first.map { ChangeRow.fileID($0) })
             }
             self.viewer.clear()
             self.folderSelectionChanged()
@@ -143,11 +176,6 @@ extension AppStore {
     }
 
     func stopComparingFolders() { folders?.task?.cancel() }
-
-    /// The files of the list in its order, those folded away too.
-    private func folderFiles(_ folders: FolderComparisonModel) -> [FileChange] {
-        ChangeTree.sideRows(changes: folders.outcome?.changes ?? [], flat: settings.flatList, collapsed: [], filter: folders.filter).compactMap(\.file)
-    }
 
     func folderSelectionChanged() {
         guard let folders, let left = folders.left, let right = folders.right else { return }
@@ -161,7 +189,7 @@ extension AppStore {
     /// The file `delta` further in the list; nil at either end.
     func folderStepTarget(_ delta: Int) -> FileChange? {
         guard let folders else { return nil }
-        let files = folderFiles(folders)
+        let files = folders.files(flat: settings.flatList)
         guard !files.isEmpty else { return nil }
         let at = files.firstIndex { ChangeRow.fileID($0) == folders.selectedID }
         let index = at.map { $0 + delta } ?? (delta > 0 ? 0 : files.count - 1)
@@ -172,16 +200,18 @@ extension AppStore {
         guard let folders, let target = folderStepTarget(delta) else { return false }
         // Its folder or its group may be folded away.
         for id in ChangeTree.ancestors(of: target.path, in: folders.collapsed) { folders.collapsed.remove(id) }
-        folders.selectedID = ChangeRow.fileID(target)
+        folders.select(ChangeRow.fileID(target))
         folderSelectionChanged()
         return true
     }
 
     // MARK: Menus
 
-    /// What can be done with a file of the list: nothing that changes it.
+    /// What can be done with a file of the list.
     func addFolderItems(to menu: NSMenu, _ change: FileChange) {
         guard let left = folders?.left, let right = folders?.right else { return }
+        addOverwriteItems(to: menu, [change])
+        menu.addItem(.separator())
         let sides: [(URL, Bool, String, String)] = [
             (left, change.kind != .added, L("Reveal in Finder (Left)", "在 Finder 中显示左侧的文件"), L("Copy Path (Left)", "复制左侧的路径")),
             (right, change.kind != .deleted, L("Reveal in Finder (Right)", "在 Finder 中显示右侧的文件"), L("Copy Path (Right)", "复制右侧的路径")),

@@ -16,7 +16,7 @@ unicode-segmentation = "1.12"
 # 9 says when Windows dropped notifications, and when a watch has ended; 8 says neither (#202). It needs Rust 1.91, which
 # the other systems' builds do not have to have.
 notify = { version = "9.0.1", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
 trash = { version = "5.2", default-features = false, features = ["coinit_apartmentthreaded"] }
 
 [target.'cfg(unix)'.dependencies]

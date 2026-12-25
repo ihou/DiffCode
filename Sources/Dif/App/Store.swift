@@ -175,6 +175,12 @@ final class AppStore {
     @ObservationIgnored var undoStack: [UndoItem] = []
     /// One edit at a time: a second click while git is still working is ignored.
     @ObservationIgnored var isApplyingEdit = false
+    /// What it does is taking one back.
+    var isUndoing = false
+    /// Files being copied over those of the other side of a comparison (#201).
+    var overwriting: OverwritingProgress?
+    /// Closing or quitting was asked for meanwhile: told once that is over whether nothing is left to be said in the window.
+    @ObservationIgnored var afterOverwriting: ((Bool) -> Void)?
     /// The last tick on a new file being carried out (`setTracked`): the next one waits for it.
     @ObservationIgnored var trackingWork: Task<Void, Never>?
     @ObservationIgnored weak var window: NSWindow?
@@ -353,6 +359,8 @@ final class AppStore {
         reorderTask?.cancel()
         autoFetcher.stop()
         toastWork?.cancel()
+        // What was replaced where there is no Trash is kept until now (#201).
+        if isComparisonWindow { undoStack.forEach { $0.discard() } }
     }
 
     /// The app came to the front or went to the back, or the window was covered or uncovered. Periodic work runs

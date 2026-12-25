@@ -102,6 +102,14 @@ private struct TextComparisonHeader: View {
                 viewer.toggleWrap()
             }
             Divider().frame(height: 14)
+            if viewer.comparesFiles, store.canOverwriteFiles {
+                // Always the one to the left first, as the sides are.
+                ForEach([Side.left, .right], id: \.self) { to in
+                    IconButton(symbol: to == .left ? "arrow.left.to.line" : "arrow.right.to.line", help: AppStore.overwriteTitle(to, replaced: 1, added: 0),
+                               size: 12.5, isEnabled: store.canOverwriteFile(to)) { store.askToOverwriteFile(to) }
+                }
+                Divider().frame(height: 14)
+            }
             IconButton(symbol: "arrow.left.arrow.right", help: L("Swap Sides", "交换两侧"), size: 12.5, isEnabled: viewer.hasTexts) { store.swapTexts() }
             IconButton(symbol: "trash", help: L("Clear Both Sides", "清空两侧"), size: 12.5, isEnabled: viewer.hasTexts) { store.clearTexts() }
             Divider().frame(height: 14)

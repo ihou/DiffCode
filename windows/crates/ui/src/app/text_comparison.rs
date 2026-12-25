@@ -2,9 +2,9 @@
 //! Both sides are edited as a file is, and the diff follows; none of it is in a repository or written to a file. The
 //! window is DiffCode started again, as a folder's window is (#27), with no project in it.
 //!
-//! Compare Files (#174) is the same window with two files read in. They are only looked at: what is typed over them
-//! stays in the window, which says so, and a file written elsewhere meanwhile is read again on the way back. A file can be
-//! on a server reached over SSH (#197).
+//! Compare Files (#174) is the same window with two files read in. What is typed over them stays in the window, which
+//! says so, and a file written elsewhere meanwhile is read again on the way back. A file can be on a server reached over
+//! SSH (#197). One can be replaced with the other (#201, `overwriting`); nothing else changes them.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -136,6 +136,12 @@ impl Viewer {
             let file = texts.files[side as usize].as_ref().filter(|f| f.is_empty || !doc.buffer(side).is_blank())?;
             Some((file, depths[side as usize] > file.depth))
         })
+    }
+
+    /// The files on both sides, when both are files, and whether the text of each was changed here since.
+    pub(super) fn compared_files(&self) -> Option<[(PathBuf, bool); 2]> {
+        let [left, right] = self.files_shown();
+        Some([left?, right?].map(|(file, changed)| (file.path.clone(), changed)))
     }
 
     /// Both sides are files read in (#174), rather than texts typed or pasted.
@@ -366,8 +372,8 @@ impl App {
     fn ask_for_files(&mut self, [left, right]: [String; 2]) {
         let mut request = DialogRequest::new(DialogStyle::Info, Icon::DocumentText, l("Compare Files", "比较文件"), l("Compare", "比较"))
             .message(l(
-                "Files on this computer, or on a server you reach over SSH, written as for scp: me@server:/etc/nginx/nginx.conf. They are only looked at, never changed.",
-                "这台电脑上的文件，或通过 SSH 连接的服务器上的文件，写法和 scp 一样：me@server:/etc/nginx/nginx.conf。只看，不会修改。",
+                "Files on this computer, or on a server you reach over SSH, written as for scp: me@server:/etc/nginx/nginx.conf. Comparing changes neither.",
+                "这台电脑上的文件，或通过 SSH 连接的服务器上的文件，写法和 scp 一样：me@server:/etc/nginx/nginx.conf。比较不会改动文件。",
             ))
             .with_two_inputs(
                 (&l("Left", "左侧"), &l("Path, or me@server:/path", "文件路径，或 me@server:/路径"), &left),
@@ -586,7 +592,7 @@ impl App {
     }
 
     pub(super) fn text_context_menu(&self) -> Vec<MenuItem> {
-        vec![
+        let mut items = vec![
             MenuItem::new(l("Cut", "剪切"), |app| app.canvas_clipboard(ClipboardCommand::Cut)).shortcut("Ctrl+X"),
             MenuItem::new(l("Copy", "复制"), |app| app.canvas_clipboard(ClipboardCommand::Copy)).shortcut("Ctrl+C"),
             MenuItem::new(l("Paste", "粘贴"), |app| app.canvas_clipboard(ClipboardCommand::Paste)).shortcut("Ctrl+V"),
@@ -595,7 +601,13 @@ impl App {
             MenuItem::new(l("Open File on This Side…", "在这一侧打开文件…"), |app| app.choose_compared_file()),
             MenuItem::new(l("Swap Sides", "交换两侧"), |app| app.swap_texts()),
             MenuItem::new(l("Clear Both Sides", "清空两侧"), |app| app.clear_texts()),
-        ]
+        ];
+        let overwriting = self.overwrite_file_items();
+        if !overwriting.is_empty() {
+            items.push(MenuItem::separator());
+            items.extend(overwriting);
+        }
+        items
     }
 }
 

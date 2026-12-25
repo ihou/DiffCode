@@ -1,6 +1,6 @@
 //! Compare Folders (#146): two folders picked or dropped in, what differs between them in a list, and the file picked
-//! there as any comparison shows, in a window of its own. Nothing here changes either. The window is DiffCode started
-//! again, as a folder's window is (#27), with no project in it.
+//! there as any comparison shows, in a window of its own. Neither is changed, but by copying files from one to the other
+//! (#201, `overwriting`). The window is DiffCode started again, as a folder's window is (#27), with no project in it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use crate::core::git::{self, ChangeKind, FileChange};
 use crate::core::lang::l;
 use crate::core::lf;
 use crate::geom::{Point, Rect};
+use crate::platform::Waker;
 use crate::text_field::TextField;
 
 /// Starts DiffCode as such a window; the two folders may follow.
@@ -38,6 +39,8 @@ pub struct Folders {
     pub collapsed: HashSet<String>,
     pub filter: TextField,
     pub selected: Option<String>,
+    /// Every row picked, for what is done with several files at once.
+    pub picked: HashSet<String>,
     pub list_width: Option<f32>,
 }
 
@@ -56,6 +59,34 @@ impl Folders {
     pub fn selected_change(&self) -> Option<&FileChange> {
         let path = ChangeRow::path_of(self.selected.as_deref().filter(|id| id.starts_with("f:"))?);
         self.changes().iter().find(|c| c.path == path)
+    }
+
+    /// Picks one row, and no other.
+    pub fn select(&mut self, id: Option<String>) {
+        self.picked = id.iter().cloned().collect();
+        self.selected = id;
+    }
+
+    /// The files that what is done with a row is for: those under it, or under every row picked when it is one of them.
+    pub fn files_under(&self, row: &str) -> Vec<FileChange> {
+        let one = HashSet::from([row.to_string()]);
+        change_tree::side_files_for(if self.picked.contains(row) { &self.picked } else { &one }, self.changes(), &self.filter.text)
+    }
+
+    /// Takes files out that are the same on both sides now. The one picked makes way for the next.
+    pub fn take_out(&mut self, paths: &HashSet<String>, flat: bool) {
+        let goes = |file: &FileChange| paths.contains(&file.path);
+        if self.selected_change().is_none_or(goes) {
+            let files = self.files(flat);
+            let last = files.iter().rposition(goes).unwrap_or(0);
+            let next = files[last..].iter().find(|f| !goes(f)).or_else(|| files[..last].iter().rev().find(|f| !goes(f)));
+            self.select(next.map(ChangeRow::change_id));
+        }
+        if let Some(outcome) = self.outcome.as_mut() {
+            let before = outcome.changes.len();
+            outcome.changes.retain(|c| !goes(c));
+            outcome.same += before - outcome.changes.len();
+        }
     }
 
     /// The files of the list in its order, those folded away too.
@@ -78,6 +109,19 @@ pub fn side_at(window: Rect, at: Point) -> Side {
         Side::Left
     } else {
         Side::Right
+    }
+}
+
+/// Draws the window again a few times a second while work goes on elsewhere, however often it is called.
+pub(super) fn now_and_then(waker: Option<Waker>) -> impl Fn() + Send + Sync {
+    let (start, shown) = (std::time::Instant::now(), AtomicU64::new(0));
+    move || {
+        let now = start.elapsed().as_millis() as u64 / 200;
+        if shown.swap(now, Ordering::Relaxed) != now {
+            if let Some(wake) = &waker {
+                wake();
+            }
+        }
     }
 }
 
@@ -181,7 +225,7 @@ impl App {
         *folders.outcome = None;
         folders.collapsed.clear();
         folders.filter.set_text("");
-        folders.selected = None;
+        folders.select(None);
         self.viewer.clear();
         self.compare_folders();
     }
@@ -198,24 +242,14 @@ impl App {
         }
         let progress = Arc::new(Progress::default());
         let options = Options { ignore_whitespace: self.settings.ignore_whitespace, ..Options::default() };
-        let waker = self.jobs.waker();
+        // How far it is shows meanwhile.
+        let moved = now_and_then(self.jobs.waker());
         let Some(folders) = self.folders.as_mut() else { return };
         folders.comparing = Some(progress.clone());
         let options = Options { include_ignored: folders.includes_ignored, ..options };
         let of = progress.clone();
         self.jobs.spawn(
-            move || {
-                // How far it is shows a few times a second.
-                let (start, shown) = (std::time::Instant::now(), AtomicU64::new(0));
-                folder_comparison::compare(&left, &right, options, &progress, || {
-                    let now = start.elapsed().as_millis() as u64 / 200;
-                    if shown.swap(now, Ordering::Relaxed) != now {
-                        if let Some(wake) = &waker {
-                            wake();
-                        }
-                    }
-                })
-            },
+            move || folder_comparison::compare(&left, &right, options, &progress, moved),
             move |app: &mut App, outcome| app.folders_compared(&of, outcome),
         );
     }
@@ -232,7 +266,8 @@ impl App {
         let first = folders.outcome.is_none();
         *folders.outcome = Some(outcome);
         if folders.selected_change().is_none() {
-            folders.selected = folders.files(flat).first().map(ChangeRow::change_id);
+            let first = folders.files(flat).first().map(ChangeRow::change_id);
+            folders.select(first);
         }
         self.viewer.clear();
         self.folder_selection_changed();
@@ -282,21 +317,22 @@ impl App {
         for id in change_tree::ancestors(&target.path, &folders.collapsed) {
             folders.collapsed.remove(&id);
         }
-        folders.selected = Some(ChangeRow::change_id(&target));
+        folders.select(Some(ChangeRow::change_id(&target)));
         self.folder_selection_changed();
         true
     }
 
     // MARK: Menus
 
-    /// What can be done with a file of the list: nothing that changes it.
+    /// What can be done with a file of the list.
     pub fn folder_file_items(&self, change: &FileChange) -> Vec<MenuItem> {
         let Some((left, right)) = self.folders.as_ref().and_then(|f| f.left.clone().zip(f.right.clone())) else { return Vec::new() };
         let sides = [
             (left, change.kind != ChangeKind::Added, l("Show in Folder (Left)", "在文件夹中显示左侧的文件"), l("Copy Path (Left)", "复制左侧的路径")),
             (right, change.kind != ChangeKind::Deleted, l("Show in Folder (Right)", "在文件夹中显示右侧的文件"), l("Copy Path (Right)", "复制右侧的路径")),
         ];
-        let mut items = Vec::new();
+        let mut items = self.overwrite_items(std::slice::from_ref(change));
+        items.push(MenuItem::separator());
         for (folder, _, reveal, _) in sides.iter().filter(|s| s.1) {
             let file = join_repo_path(folder, &change.path);
             items.push(MenuItem::new(reveal.clone(), move |app| app.requests.push(PlatformRequest::Reveal(file))));

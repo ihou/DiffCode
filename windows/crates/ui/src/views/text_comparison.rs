@@ -40,6 +40,13 @@ pub fn text_comparison(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, 
     }
 }
 
+fn overwrite_tip(to: Side) -> String {
+    match to {
+        Side::Right => l("Replace Right with Left…", "用左侧覆盖右侧…"),
+        Side::Left => l("Replace Left with Right…", "用右侧覆盖左侧…"),
+    }
+}
+
 fn header(app: &mut App, ui: &mut Ui, rect: Rect) {
     let t = ui.theme;
     let cy = rect.center().y;
@@ -74,6 +81,17 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect) {
         }
         if icon_button(ui, Id::new("texts-swap"), next(&mut right), Icon::ArrowSwap, &l("Swap Sides", "交换两侧"), filled, false).clicked {
             app.swap_texts();
+        }
+    }
+    if app.viewer.compares_files() && fits(right, 2.0) {
+        divider(ui, &mut right);
+        // The one further right is for the right side.
+        for (to, icon) in [(Side::Right, Icon::ArrowRightToLine), (Side::Left, Icon::ArrowLeftToLine)] {
+            let can = app.can_overwrite_file(to);
+            let tip = overwrite_tip(to);
+            if icon_button(ui, Id::new("texts-overwrite").with(to as usize), next(&mut right), icon, &tip, can, false).clicked {
+                app.ask_to_overwrite_file(to);
+            }
         }
     }
     if fits(right, 3.0) {

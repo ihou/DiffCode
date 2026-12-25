@@ -405,6 +405,7 @@ extension AppStore {
         // The undo puts files back only if nothing changed them since; typing on screen counts once written.
         guard viewer.saveEdits(), let item = undoStack.popLast() else { return }
         isApplyingEdit = true
+        isUndoing = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             var restoredCount = 0, skipped = 0
@@ -433,7 +434,9 @@ extension AppStore {
             }
             item.discard()
             self.isApplyingEdit = false
-            self.viewer.reload()
+            self.isUndoing = false
+            defer { self.overwritingEnded() }
+            if self.isComparisonWindow { self.compareAgain() } else { self.viewer.reload() }
             if skipped == 0 {
                 self.showToast(L("Undone · \(item.summary)", "已撤销 · \(item.summary)"))
             } else if restoredCount == 0 {

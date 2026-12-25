@@ -493,23 +493,24 @@ enum WorkingTree {
                 skipped += 1
                 continue
             }
+            if entry.moved, entry.backup.flatMap(stamp) == nil {
+                skipped += 1
+                continue
+            }
+            // What the operation left steps aside, and returns when the earlier file cannot be brought back.
+            let aside = url.deletingLastPathComponent().appendingPathComponent(".diffcode-" + UUID().uuidString)
             do {
-                if entry.moved {
-                    guard let backup = entry.backup, stamp(backup) != nil else {
-                        skipped += 1
-                        continue
+                if entry.after != nil { try fm.moveItem(at: url, to: aside) }
+                do {
+                    try putBack(entry, at: url)
+                } catch {
+                    if entry.after != nil {
+                        try? fm.removeItem(at: url)
+                        try? fm.moveItem(at: aside, to: url)
                     }
-                    try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try fm.moveItem(at: backup, to: url)
-                } else {
-                    if entry.after != nil { try fm.removeItem(at: url) }
-                    if let backup = entry.backup {
-                        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try fm.copyItem(at: backup, to: url)
-                        // A copy keeps the old modification time; build tools need to see that the file changed.
-                        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-                    }
+                    throw error
                 }
+                if entry.after != nil { try? fm.removeItem(at: aside) }
                 restored[entry.path] = .some(stamp(url))
             } catch {
                 skipped += 1
@@ -534,5 +535,16 @@ enum WorkingTree {
         let absent = zip(record.restageAbsent, await stamps(record.restageAbsent, in: record.root)).filter { $0.1 == nil }.map(\.0)
         try? await git(["add", "-A"], paths: present + absent, in: record.root)
         return (restored, skipped)
+    }
+
+    /// Puts back what `entry` kept at `url`, where nothing is.
+    private static func putBack(_ entry: Entry, at url: URL) throws {
+        guard let backup = entry.backup else { return }
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard !entry.moved else { return try fm.moveItem(at: backup, to: url) }
+        try fm.copyItem(at: backup, to: url)
+        // A copy keeps the old modification time; build tools need to see that the file changed.
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
     }
 }

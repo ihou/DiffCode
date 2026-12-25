@@ -131,14 +131,28 @@ pub fn rows_from(from: &str, changes: &[FileChange], flat: bool, collapsed: &Has
 
 /// The rows of two folders compared (#146): what differs, then what only one of them has.
 pub fn side_rows(changes: &[FileChange], flat: bool, collapsed: &HashSet<String>, filter: &str) -> Vec<ChangeRow> {
-    let needle = filter.trim().to_lowercase();
-    let visible: Vec<&FileChange> = changes.iter().filter(|c| needle.is_empty() || c.path.to_lowercase().contains(&needle)).collect();
+    let visible = passing(changes, filter);
     let groups = vec![("differ", l("Different", "内容不同")), ("left", l("Only on the Left", "只在左侧")), ("right", l("Only on the Right", "只在右侧"))];
-    grouped(&visible, groups, flat, collapsed, "", |c| match c.kind {
+    grouped(&visible, groups, flat, collapsed, "", side_of)
+}
+
+fn passing<'a>(changes: &'a [FileChange], filter: &str) -> Vec<&'a FileChange> {
+    let needle = filter.trim().to_lowercase();
+    changes.iter().filter(|c| needle.is_empty() || c.path.to_lowercase().contains(&needle)).collect()
+}
+
+fn side_of(change: &FileChange) -> &'static str {
+    match change.kind {
         ChangeKind::Deleted => "left",
         ChangeKind::Added => "right",
         _ => "differ",
-    })
+    }
+}
+
+/// `files_for`, of the rows of `side_rows`: what the filter leaves out is not under them.
+pub fn side_files_for(ids: &HashSet<String>, changes: &[FileChange], filter: &str) -> Vec<FileChange> {
+    let rows = RowSet::new(ids);
+    passing(changes, filter).into_iter().filter(|c| rows.holds_in(c, side_of(c))).cloned().collect()
 }
 
 fn grouped(
@@ -266,11 +280,15 @@ impl<'a> RowSet<'a> {
     }
 
     pub fn holds(&self, change: &FileChange) -> bool {
+        self.holds_in(change, group_of(change))
+    }
+
+    /// `holds`, in a list that has the change under `group`.
+    fn holds_in(&self, change: &FileChange, group: &str) -> bool {
         if self.files.contains(&(change.is_staged(), change.path.as_str())) {
             return true;
         }
         // "c" is the single group of a commit's file list.
-        let group = group_of(change);
         self.groups.contains(group) || self.folders.iter().any(|(g, prefix)| (*g == group || *g == "c") && change.path.starts_with(prefix.as_str()))
     }
 }

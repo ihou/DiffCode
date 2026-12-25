@@ -205,20 +205,34 @@ fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Platf
             app.focus_request = Some(ids::list());
         }
     }
-    let Some(folders) = app.folders.as_ref() else { return };
-    if total > 0 || !unreadable.is_empty() {
+    let comparing = app.folders.as_ref().is_some_and(|f| f.comparing.is_some());
+    if total > 0 || !unreadable.is_empty() || comparing || app.is_applying_edit {
         let foot = area.take_bottom(t.s(30.0));
         ui.hline(foot.x, foot.y, foot.w, t.hairline);
         let mut text = foot.inset_xy(t.s(12.0), 0.0);
-        if folders.comparing.is_some() {
+        if comparing || app.is_applying_edit {
             let spin = text.take_left(t.s(18.0));
             components::spinner(ui, crate::geom::Point::new(spin.x + t.s(6.0), spin.center().y), t.s(5.0), t.text3);
         }
-        ui.label_with(text, &said, t.font(11.0), t.text3, Align::Left, Overflow::Ellipsis);
-        let hit = ui.interact(Id::new("folders-summary"), foot);
-        let tip = if unreadable.is_empty() { said.clone() } else { format!("{said}\n{}\n{}", l("Could not be read:", "无法读取："), unreadable.join("\n")) };
-        ui.tooltip(&hit, &tip);
+        if let Some(progress) = app.overwriting.clone() {
+            let stop = text.take_right(t.s(24.0));
+            let stops = progress.stopped.load(Ordering::Relaxed);
+            let b = Rect::new(stop.x, stop.center().y - t.s(11.0), t.s(24.0), t.s(22.0));
+            if icon_button(ui, Id::new("folders-stop"), b, Icon::Dismiss, &l("Stop after this file", "复制完这个文件就停"), !stops, false).clicked {
+                app.stop_overwriting();
+            }
+            let (done, total) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
+            ui.label_with(text, &lf!("Copying… {done} of {total}", "正在复制… {done} / {total}"), t.font(11.0), t.text3, Align::Left, Overflow::Ellipsis);
+        } else if app.is_applying_edit {
+            ui.label_with(text, &l("Undoing…", "正在撤销…"), t.font(11.0), t.text3, Align::Left, Overflow::Ellipsis);
+        } else {
+            ui.label_with(text, &said, t.font(11.0), t.text3, Align::Left, Overflow::Ellipsis);
+            let hit = ui.interact(Id::new("folders-summary"), foot);
+            let tip = if unreadable.is_empty() { said.clone() } else { format!("{said}\n{}\n{}", l("Could not be read:", "无法读取："), unreadable.join("\n")) };
+            ui.tooltip(&hit, &tip);
+        }
     }
+    let Some(folders) = app.folders.as_ref() else { return };
     if total == 0 {
         components::empty_state(ui, area, Icon::CheckmarkCircle, &l("No differences", "没有差异"), &said);
         return;
@@ -239,12 +253,16 @@ fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Platf
         components::empty_state(ui, area, Icon::Filter, &l("No files match", "没有匹配的文件"), "");
         return;
     }
-    let (selected, flat, row_h) = (folders.selected.clone(), app.settings.flat_list, t.s(24.0));
+    let (selected, several, flat, row_h) = (folders.selected.clone(), folders.picked.clone(), app.settings.flat_list, t.s(24.0));
     let mut clicks = RowClicks::default();
-    let result = components::list(ui, vs.list(memory), ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref()), |ui, i, r, _, _| {
+    let view = ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref()).multi(&several);
+    let result = components::list(ui, vs.list(memory), view, |ui, i, r, _, _| {
         draw_file_row(ui, list_id, &rows[i], i, r, flat.then_some(""), None, true, &mut clicks);
     });
     hover_tip(ui, vs, area, row_h, rows, memory, false);
+    if let (Some(set), Some(folders)) = (result.multi.clone(), app.folders.as_mut()) {
+        folders.picked = set;
+    }
     let mut picked = result.select.clone();
     if let Some(i) = clicks.chevron {
         fold(app, &rows[i]);
@@ -266,7 +284,10 @@ fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Platf
             handled = app.folders.as_mut().is_some_and(|f| !f.filter.text.is_empty() && { f.filter.set_text(""); true });
         } else if let Some(folders) = app.folders.as_mut() {
             match tree_key(key, index.map(|i| &rows[i]), rows, &mut folders.collapsed) {
-                Some(TreeKey::Select(row)) => picked = Some(Some(row)),
+                Some(TreeKey::Select(row)) => {
+                    folders.picked = HashSet::from([row.clone()]);
+                    picked = Some(Some(row));
+                }
                 Some(TreeKey::Open) => app.focus_viewer(),
                 Some(TreeKey::Handled) => {}
                 None => handled = false,
@@ -291,16 +312,25 @@ fn fold(app: &mut App, row: &ChangeRow) {
 }
 
 fn menu(app: &App, row: &ChangeRow) -> Vec<MenuItem> {
-    if let Some(file) = row.file() {
+    let files = app.folders.as_ref().map(|f| f.files_under(&row.id)).unwrap_or_default();
+    if let ([file], Some(_)) = (&files[..], row.file()) {
         return app.folder_file_items(file);
     }
+    let mut items = app.overwrite_items(&files);
+    items.push(MenuItem::separator());
+    if row.file().is_some() {
+        let paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+        items.push(MenuItem::new(l("Copy Relative Paths", "复制相对路径"), move |app| app.copy_paths(&paths, None)));
+        return items;
+    }
     let of = row.clone();
-    vec![
+    items.extend([
         MenuItem::new(if row.expanded { l("Collapse", "折叠") } else { l("Expand", "展开") }, move |app| fold(app, &of)),
         MenuItem::new(l("Expand All", "全部展开"), |app| {
             if let Some(folders) = app.folders.as_mut() {
                 folders.collapsed.clear();
             }
         }),
-    ]
+    ]);
+    items
 }

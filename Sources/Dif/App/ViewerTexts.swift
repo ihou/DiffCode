@@ -3,8 +3,9 @@ import AppKit
 /// Compare Text (#135): two texts of the user's own on the two sides, both of them edited as a file is, and the diff
 /// following. No file, no repository: nothing here is saved.
 ///
-/// Compare Files (#174) is the same with two files read in. They are only looked at: what is typed over them stays in
-/// the window, which says so, and a file written elsewhere meanwhile is read again on the way back.
+/// Compare Files (#174) is the same with two files read in. What is typed over them stays in the window, which says so,
+/// and a file written elsewhere meanwhile is read again on the way back. One can be replaced with the other (#201,
+/// `Overwriting`); nothing else changes them.
 extension ViewerModel {
     /// What the viewer knows of the two texts besides the text.
     @MainActor
@@ -87,6 +88,12 @@ extension ViewerModel {
 
     /// The files shown, whether or not their text was changed here.
     var comparedURLs: [URL] { filesShown.compactMap { $0?.file.url } }
+
+    /// The files on both sides, when both are files, and whether the text of each was changed here since.
+    var bothFiles: [(url: URL, isChanged: Bool)]? {
+        let files = filesShown.compactMap { $0.map { ($0.file.url, $0.isChanged) } }
+        return files.count == 2 ? files : nil
+    }
 
     /// A side was typed into, or its text replaced.
     func textsEdited() {

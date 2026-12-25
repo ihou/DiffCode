@@ -38,6 +38,7 @@ pub mod project_drop;
 pub mod project_groups;
 pub mod project_icons;
 pub mod one_folder;
+pub mod overwriting;
 pub mod only_conflicts;
 pub mod project_names;
 pub mod project_order;
@@ -398,6 +399,10 @@ pub struct App {
     pub tabs: project_tabs::TabsState,
     /// This window compares two folders (#146), and has no projects; None for every other.
     pub folders: Option<folder_comparison::Folders>,
+    /// Files being copied over those of the other side of a comparison (#201).
+    pub overwriting: Option<std::sync::Arc<crate::core::folder_comparison::Progress>>,
+    /// Closing was asked for meanwhile: once that is done, or undone.
+    closes_after_edit: bool,
     /// The row of files open above the viewer (#120).
     pub viewer_strip: viewer_tabs::StripState,
     /// The height of that row this frame (0 without it).
@@ -564,6 +569,8 @@ impl App {
             tree_drag: None,
             tabs: Default::default(),
             folders: None,
+            overwriting: None,
+            closes_after_edit: false,
             viewer_strip: Default::default(),
             tabs_height: 0.0,
             focus: None,
@@ -876,6 +883,13 @@ impl App {
             next = Some(next.map_or(t, |n| n.min(t)));
         }
         self.drain_events();
+        if self.closes_after_edit && !self.is_applying_edit {
+            self.closes_after_edit = false;
+            // Not over what could not be done.
+            if self.dialog.is_none() && self.quit_requested() {
+                self.quit_agreed();
+            }
+        }
         if let Some(toast) = &self.toast {
             if toast.until <= Instant::now() {
                 self.toast = None;
@@ -3810,6 +3824,12 @@ impl App {
         }
         // Asked again while the writes to other computers are being waited for: the wait asks when it ends.
         if self.quit_after_remote_writes.is_some() {
+            return false;
+        }
+        // Files are not left half copied.
+        if self.is_comparison_window() && self.is_applying_edit {
+            self.closes_after_edit = true;
+            self.show_toast(l("The window closes once the files are copied", "文件复制完就关闭窗口"));
             return false;
         }
         let mut unsaved: Vec<dialog::DialogItem> = self

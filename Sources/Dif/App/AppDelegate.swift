@@ -168,6 +168,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !quitConfirmed else { return .terminateNow }
         // Asked again while the writes to other computers are being waited for: the wait asks when it ends.
         guard remoteWritesWait == nil else { return .terminateCancel }
+        // Files are not left half copied.
+        if let store = stores.first(where: \.isOverwriting) {
+            store.waitForOverwriting(L("\(appName) quits once the files are copied", "文件复制完就退出 \(appName)")) { [weak self] goesOn in
+                if goesOn { NSApp.terminate(nil) } else { self?.relaunchAfterQuit = false }
+            }
+            return .terminateCancel
+        }
         // Typing not yet written goes to the file; if it cannot (or could not, in a file left since), ask rather than
         // lose it. Every window's; the question goes to the first window that has some.
         var unsaved: [DialogRequest.Item] = []
@@ -306,11 +313,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func undoTypingOrEdit(_ sender: Any?) {
         if let manager = textUndoManager {
             if manager.canUndo { manager.undo() }
-        } else if let canvas = editingCanvas, canvas.canUndoTyping {
+        } else if let canvas = editingCanvas, canvas.canUndoTyping, !store.undoesOverwriting {
             // Typing in the diff, and changes rolled back there.
             store.viewer.markdownView?.textView.commitComposition()
             canvas.undoTyping()
-        } else {
+        } else if !store.comparesTexts || store.undoesOverwriting {
             store.undoEdit()
         }
     }
@@ -559,6 +566,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, let sender else { return }
             self.closeAgreed.insert(ObjectIdentifier(sender))
             sender.close()
+        }
+        if store.isOverwriting {
+            store.waitForOverwriting(L("The window closes once the files are copied", "文件复制完就关闭窗口")) { [weak sender] in if $0 { sender?.performClose(nil) } }
+            return false
         }
         let unsaved = unsavedTexts(in: store)
         if !unsaved.isEmpty {
@@ -830,9 +841,9 @@ extension AppDelegate: NSMenuItemValidation {
         // ⌘Z typed into a terminal is the terminal's, and not a request to change files.
         if store.terminals.focusedID != nil { return false }
         if let manager = textUndoManager { return manager.canUndo }
-        if let canvas = editingCanvas, canvas.canUndoTyping { return true }
-        guard store.canUndoEdit else { return false }
-        item.title = L("Undo Rollback / Delete", "撤销回滚 / 删除")
+        if let canvas = editingCanvas, canvas.canUndoTyping, !store.undoesOverwriting { return true }
+        guard store.canUndoEdit, !store.comparesTexts || store.undoesOverwriting else { return false }
+        item.title = store.isComparisonWindow ? L("Undo Replacing Files", "撤销覆盖") : L("Undo Rollback / Delete", "撤销回滚 / 删除")
         return true
     }
 }

@@ -788,7 +788,11 @@ impl App {
                     part.record.discard();
                 }
                 app.is_applying_edit = false;
-                app.viewer.reload();
+                if app.is_comparison_window() {
+                    app.compare_again();
+                } else {
+                    app.viewer.reload();
+                }
                 let summary = &item.summary;
                 if skipped == 0 {
                     app.show_toast(lf!("Undone · {summary}", "已撤销 · {summary}"));

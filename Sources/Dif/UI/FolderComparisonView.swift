@@ -181,7 +181,7 @@ private struct FolderComparisonList: View {
                 } else {
                     list(rows)
                 }
-                if !changes.isEmpty || !outcome.unreadable.isEmpty { footer(outcome) }
+                if !changes.isEmpty || !outcome.unreadable.isEmpty || folders.isComparing || store.overwriting != nil || store.isUndoing { footer(outcome) }
             } else {
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.small)
@@ -198,7 +198,7 @@ private struct FolderComparisonList: View {
     }
 
     private func list(_ rows: [ChangeRow]) -> some View {
-        KeyboardList(rows: rows, selection: $folders.selectedID, focusToken: store.listFocusToken,
+        KeyboardList(rows: rows, selection: $folders.selectedID, multiSelection: $folders.pickedIDs, focusToken: store.listFocusToken,
                      onKey: { event, row in handleKey(event, row, rows) },
                      onDoubleClick: { row in if row.file != nil { store.focusViewer() } else { toggle(row) } },
                      menu: { row in menu(row) }) { row, _, _ in
@@ -208,14 +208,28 @@ private struct FolderComparisonList: View {
 
     private func footer(_ outcome: FolderComparison.Outcome) -> some View {
         HStack(spacing: 6) {
-            if folders.isComparing { ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: UI.s(12), height: UI.s(12)) }
-            Text(Self.summary(outcome)).font(.ui(size: 11)).foregroundStyle(Color.difText3).lineLimit(2)
+            if folders.isComparing || store.overwriting != nil || store.isUndoing {
+                ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: UI.s(12), height: UI.s(12))
+            }
+            Text(doing ?? Self.summary(outcome)).font(.ui(size: 11)).foregroundStyle(Color.difText3).lineLimit(2).monospacedDigit()
             Spacer(minLength: 0)
+            if let overwriting = store.overwriting {
+                IconButton(symbol: "xmark", help: L("Stop after this file", "复制完这个文件就停"), size: 10, isEnabled: !overwriting.stops) { store.stopOverwriting() }
+                    .frame(height: UI.s(14))
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .overlay(alignment: .top) { Rectangle().fill(Color.difHairline).frame(height: 1) }
         .help(outcome.unreadable.isEmpty ? "" : L("Could not be read:", "无法读取：") + "\n" + outcome.unreadable.prefix(10).joined(separator: "\n"))
+    }
+
+    /// What is being done with the files (#201).
+    private var doing: String? {
+        if let overwriting = store.overwriting {
+            return L("Copying… \(overwriting.done) of \(overwriting.total)", "正在复制… \(overwriting.done) / \(overwriting.total)")
+        }
+        return store.isUndoing ? L("Undoing…", "正在撤销…") : nil
     }
 
     /// What is not in the list: how much is the same, and what was left out.
@@ -264,12 +278,19 @@ private struct FolderComparisonList: View {
 
     private func menu(_ row: ChangeRow) -> NSMenu? {
         let menu = NSMenu()
-        guard let file = row.file else {
+        let files = folders.files(under: row.id)
+        if row.file != nil, files.count == 1 {
+            store.addFolderItems(to: menu, files[0])
+            return menu
+        }
+        store.addOverwriteItems(to: menu, files)
+        menu.addItem(.separator())
+        guard row.file != nil else {
             menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
             menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { folders.collapsed.removeAll() })
             return menu
         }
-        store.addFolderItems(to: menu, file)
+        menu.addItem(ClosureMenuItem(L("Copy Relative Paths", "复制相对路径")) { store.copyPaths(files.map(\.path)) })
         return menu
     }
 }
