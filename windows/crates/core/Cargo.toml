@@ -11,14 +11,17 @@ rust-version.workspace = true
 encoding_rs = "0.8"
 sha2 = "0.10"
 unicode-segmentation = "1.12"
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [target.'cfg(windows)'.dependencies]
+# 9 says when Windows dropped notifications, and when a watch has ended; 8 says neither (#202). It needs Rust 1.91, which
+# the other systems' builds do not have to have.
+notify = { version = "9.0.1", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
 trash = { version = "5.2", default-features = false, features = ["coinit_apartmentthreaded"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 # The desktop's Trash (freedesktop.org), so a deleted file outlives the run as it does in the Recycle Bin.
 [target.'cfg(target_os = "linux")'.dependencies]

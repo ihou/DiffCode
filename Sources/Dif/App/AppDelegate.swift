@@ -357,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         stores.forEach { $0.visibilityChanged() }
+        stores.forEach { $0.currentProject?.lookAgain() }
         stores.forEach { $0.reorderProjects(after: 0.3, within: 2) }
         stores.forEach { $0.readWrittenTexts() }
         CommandNotifier.shared.clear()

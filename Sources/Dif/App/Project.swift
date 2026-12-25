@@ -456,7 +456,7 @@ final class Project: Identifiable {
     @ObservationIgnored private(set) var lastChange: TimeInterval?
     @ObservationIgnored private var headTime: (oid: String, time: TimeInterval?)?
     /// Whether a refresh is on its way or due, so that `lastChange` may be about to move.
-    var isBeingRead: Bool { !needsAccess && !isDormant && (isRefreshing || refreshScheduled || needsRefreshWhenVisible) }
+    var isBeingRead: Bool { !needsAccess && !isDormant && (refreshTask != nil || refreshScheduled || needsRefreshWhenVisible) }
     /// In the mode, once the status has been read split: until then the list stays as it was rather than empty.
     var isStaging: Bool { usesStagingArea && status.isSplit }
 
@@ -666,12 +666,12 @@ final class Project: Identifiable {
             return
         }
         guard watcher == nil, !needsAccess, !isDormant else { return }
-        watcher = FileWatcher(root: url) { [weak self] _, gitStateChanged in
+        watcher = FileWatcher(root: url) { [weak self] changes in
             let project = self
             DispatchQueue.main.async {
                 guard let self = project else { return }
                 self.fileIndexStale = true
-                if gitStateChanged {
+                if changes.gitState {
                     self.graphStale = true
                     if !self.commits.isEmpty { self.logStale = true }
                 }
@@ -713,13 +713,25 @@ final class Project: Identifiable {
         }
     }
 
-    func refresh() {
+    /// DiffCode came back to the front with this project on screen: read once more even though it is watched, in case a
+    /// change was not told of (#202), its branches too. Not when that was done a moment ago.
+    func lookAgain() {
+        guard !isPolled, hasLoaded, Date().timeIntervalSince(lastRefresh) >= 2 else { return }
+        graphStale = true
+        refresh(quietly: true)
+    }
+
+    /// As if the last look at it was some time ago, for the tests.
+    func forgetLastLook() { lastRefresh = .distantPast }
+
+    /// - Parameter quietly: without the spinner, for a look nobody asked for.
+    func refresh(quietly: Bool = false) {
         guard !needsAccess, !isDormant else { return }
         if refreshTask != nil {
             refreshQueued = true
             return
         }
-        isRefreshing = true
+        isRefreshing = !quietly
         needsRefreshWhenVisible = false
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -751,13 +763,12 @@ final class Project: Identifiable {
                                                headMoved: self.hasLoaded && fresh.headOID != self.status.headOID, root: self.url)
                 }
                 if fresh != self.status {
-                    if self.isRemote {
-                        // What file events say for a folder on this Mac: the files changed, and git's state too.
-                        self.fileIndexStale = true
-                        if fresh.headOID != self.status.headOID || fresh.branch != self.status.branch {
-                            if self.hasLoaded { self.graphStale = true }
-                            if !self.commits.isEmpty { self.logStale = true }
-                        }
+                    // On another computer, the only sign that the files changed, and git's state too: a commit, a
+                    // checkout or a push in a terminal. Here one more, as macOS does not always tell of every change.
+                    self.fileIndexStale = true
+                    if fresh.movedSince(self.status) {
+                        if self.hasLoaded { self.graphStale = true }
+                        if !self.commits.isEmpty { self.logStale = true }
                     }
                     self.status = fresh
                     // The next merge starts with the whole list.

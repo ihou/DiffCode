@@ -1221,6 +1221,13 @@ impl RepoStatus {
     pub fn short_head(&self) -> String {
         self.head_oid.as_deref().map(|h| h.chars().take(7).collect()).unwrap_or_default()
     }
+
+    /// HEAD, its branch or the branch it follows is at another commit than `before`: a commit, a checkout, a fetch, or a
+    /// push, which moves no more than how far the two are apart.
+    pub fn moved_since(&self, before: &RepoStatus) -> bool {
+        let place = |s: &RepoStatus| (s.head_oid.clone(), s.branch.clone(), s.upstream.clone(), s.ahead, s.behind);
+        place(self) != place(before)
+    }
 }
 
 pub fn status(dir: &Path, git_directory: Option<&Path>) -> Result<RepoStatus> {

@@ -729,6 +729,12 @@ struct RepoStatus: Equatable {
     var conflictCount: Int { changes.reduce(0) { $0 + ($1.kind == .conflicted ? 1 : 0) } }
 
     var shortHead: String { headOID.map { String($0.prefix(7)) } ?? "" }
+
+    /// HEAD, its branch or the branch it follows is at another commit than `before`: a commit, a checkout, a fetch, or a
+    /// push, which moves no more than how far the two are apart.
+    func movedSince(_ before: RepoStatus) -> Bool {
+        headOID != before.headOID || branch != before.branch || upstream != before.upstream || ahead != before.ahead || behind != before.behind
+    }
 }
 
 extension Git {

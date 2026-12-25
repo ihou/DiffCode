@@ -581,6 +581,42 @@ final class DockedGraphTests: XCTestCase {
         XCTAssertEqual(GraphColumns.fitting(UI.s(300)), GraphColumns(author: false, date: false, hash: false))
     }
 
+    /// Notifications of changes can be lost (#202), which is what a project nobody watches comes to: coming back to
+    /// DiffCode shows what changed all the same, and so do Refresh and the next look at the project's status.
+    @MainActor func testAChangeNobodyToldOfShowsInADockedGraph() async throws {
+        let shop = try await project("shop", commits: 2)
+        shop.stopWatching()
+        _ = try await Git.run(["init", "-q", "--bare", "shop.git"], in: folder)
+        for line in [["remote", "add", "origin", "../shop.git"], ["push", "-q", "-u", "origin", "main"], ["commit", "-q", "--allow-empty", "-m", "shop 3"]] {
+            _ = try await Git.run(line, in: shop.url)
+        }
+        store.select(shop)
+        store.toggleGraph()
+        let graph = store.gitGraph
+        var toPush: Int? { graph.refs.first { $0.name == "refs/heads/main" }?.ahead }
+        shop.refresh()
+        try await waitUntil("one commit to push") { toPush == 1 && shop.status.ahead == 1 && !shop.isBeingRead }
+
+        // Pushed in a terminal: HEAD stays where it is, and only the count goes.
+        _ = try await Git.run(["push", "-q"], in: shop.url)
+        shop.refresh()
+        try await waitUntil("nothing left to push") { toPush == 0 && !shop.isBeingRead }
+
+        // A branch made elsewhere changes nothing in the status.
+        func lists(_ name: String) -> Bool { graph.refs.contains { $0.shortName == name } }
+        _ = try await Git.run(["branch", "one"], in: shop.url)
+        shop.forgetLastLook()
+        shop.lookAgain()
+        XCTAssertFalse(shop.isRefreshing, "nobody asked for it")
+        try await waitUntil("the branch, back in DiffCode") { lists("one") && !shop.isBeingRead }
+        // Looked at a moment ago: not again.
+        shop.lookAgain()
+        XCTAssertFalse(shop.isBeingRead)
+        _ = try await Git.run(["branch", "two"], in: shop.url)
+        store.refreshCurrent()
+        try await waitUntil("the branch, after Refresh") { lists("two") }
+    }
+
     // MARK: The file tree as a tab
 
     @MainActor func testTheFileTreeMovesBetweenTheSidebarAndTheList() async throws {

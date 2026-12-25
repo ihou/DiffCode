@@ -79,8 +79,12 @@ extension Git {
 
     /// The commits `revisions` select ("a..b", or "x", "--not", "--branches"), newest first.
     static func commits(_ revisions: String..., in dir: URL, limit: Int = 50) async -> [Commit] {
-        guard let data = try? await run(["log", "--format=\(logFormat)", "--max-count=\(limit)"] + revisions + ["--"], in: dir) else { return [] }
-        return parseLog(data)
+        (try? await tryCommits(revisions, in: dir, limit: limit)) ?? []
+    }
+
+    /// `commits`, or why git could not tell.
+    private static func tryCommits(_ revisions: [String], in dir: URL, limit: Int) async throws -> [Commit] {
+        parseLog(try await run(["log", "--format=\(logFormat)", "--max-count=\(limit)"] + revisions + ["--"], in: dir))
     }
 
     /// How many commits `revisions` select; 0 when git cannot tell.
@@ -325,14 +329,98 @@ extension Git {
 
     // MARK: Branches
 
-    /// Deletes a local branch. Without `force`, git refuses one whose commits are on no other branch.
-    static func deleteBranch(_ name: String, force: Bool, in dir: URL) async throws {
-        _ = try await run(["branch", force ? "-D" : "-d", name], in: dir)
+    /// What deleting a local branch came to.
+    enum Deletion: Equatable {
+        /// It is gone. `tip`: the commit it was at, to bring it back there. `changesIn`: the branch that has all it
+        /// changed, where that has other commits for it.
+        case done(tip: String, changesIn: String?)
+        /// It is still there: these commits are on no other branch, newest first, and no main branch has their changes.
+        case unmerged([Commit])
     }
 
-    /// git refused to delete a branch because its commits would be lost.
-    static func isNotFullyMerged(_ message: String) -> Bool {
-        message.contains("not fully merged")
+    /// Deletes a local branch; without `force`, only when nothing is lost by it. git itself looks no further than the
+    /// branch it follows, or the one checked out, and there for the same commits: a branch merged as one commit (squash)
+    /// or rebased is not merged to it (#203).
+    static func deleteBranch(_ name: String, force: Bool, in dir: URL) async throws -> Deletion {
+        let tip = try await runString(["show-ref", "--verify", "--hash", "refs/heads/" + name], in: dir).trimmingCharacters(in: .whitespacesAndNewlines)
+        var changesIn: String?
+        if !force {
+            do {
+                _ = try await run(["branch", "-d", name], in: dir)
+                return .done(tip: tip, changesIn: nil)
+            } catch let failure as Failure where failure.message.contains("not fully merged") {}
+            let own = try await tryCommits([tip, "--not", "--exclude=\(name)", "--branches", "--remotes"], in: dir, limit: 200)
+            if !own.isEmpty {
+                changesIn = await mainBranch(withChangesOf: tip, but: name, in: dir)
+                guard changesIn != nil else { return .unmerged(own) }
+            }
+        }
+        _ = try await run(["branch", "-D", name], in: dir)
+        return .done(tip: tip, changesIn: changesIn)
+    }
+
+    /// The branches others are merged into, "refs/heads/main" and "main": the one checked out, the usual names, here and
+    /// on the remotes, and what a remote has as its default. Never `but` itself, nor two at the same commit.
+    private static func mainBranches(but: String, in dir: URL) async -> [(name: String, shortName: String)] {
+        let usual: Set<String> = ["main", "master", "develop", "dev", "trunk"]
+        let format = "--format=%(objectname)%00%(refname)%00%(refname:short)%00%(symref)%00%(HEAD)"
+        let out = (try? await runString(["for-each-ref", format, "refs/heads", "refs/remotes"], in: dir)) ?? ""
+        let refs = out.split(separator: "\n").map { $0.split(separator: "\0", omittingEmptySubsequences: false).map(String.init) }.filter { $0.count == 5 }
+        let defaults = Set(refs.map { $0[3] }.filter { !$0.isEmpty })
+        var found: [(rank: Int, ref: [String])] = []
+        for ref in refs where ref[3].isEmpty && ref[1] != "refs/heads/" + but {
+            let isRemote = ref[1].hasPrefix("refs/remotes/")
+            // "main" of "refs/heads/main", and of "refs/remotes/origin/main".
+            let name = ref[1].split(separator: "/", maxSplits: isRemote ? 3 : 2).last.map(String.init) ?? ""
+            if ref[4] == "*" {
+                found.append((0, ref))
+            } else if usual.contains(name) {
+                found.append((isRemote ? 2 : 1, ref))
+            } else if defaults.contains(ref[1]) {
+                found.append((2, ref))
+            }
+        }
+        var seen = Set<String>()
+        let sorted = found.enumerated().sorted { ($0.element.rank, $0.offset) < ($1.element.rank, $1.offset) }.map(\.element.ref)
+        return sorted.filter { seen.insert($0[0]).inserted }.prefix(8).map { ($0[1], $0[2]) }
+    }
+
+    /// The main branch that has everything the branch `name` changed up to `tip`, or had it before others went on from
+    /// there: merging `tip` into it changes nothing. Needs git 2.38; none before that.
+    private static func mainBranch(withChangesOf tip: String, but name: String, in dir: URL) async -> String? {
+        // Commits as "tree commit": first where the branches are now, then those since that may have brought the changes.
+        func log(_ args: [String]) async -> [Substring] {
+            ((try? await runString(["--literal-pathspecs", "log", "--format=%T %H"] + args, in: dir)) ?? "").split(separator: "\n")
+        }
+        let mains = await mainBranches(but: name, in: dir)
+        var places: [(commit: Substring, branch: String)] = []
+        for main in mains { places += await log(["--max-count=1", main.name, "--"]).map { ($0, main.shortName) } }
+        for main in mains {
+            guard let base = (try? await runString(["merge-base", main.name, tip], in: dir))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let changed = try? await runString(["diff", "--name-only", "--no-renames", "-z", base, tip], in: dir) else { continue }
+            // As many of the files as fit on a command line.
+            var room = 8000
+            let paths = changed.split(separator: "\0").prefix {
+                room -= $0.utf8.count + 3
+                return room > 0
+            }
+            // What it changed it took back: that is nowhere else.
+            if paths.isEmpty { return nil }
+            places += await log(["--max-count=40", "\(base)..\(main.name)", "--"] + paths.map(String.init)).map { ($0, main.shortName) }
+        }
+        var seen = Set<Substring>()
+        for place in places.filter({ seen.insert($0.commit).inserted }).prefix(60) {
+            let parts = place.commit.split(separator: " ")
+            guard parts.count == 2 else { return nil }
+            do {
+                let merged = try await runString(["merge-tree", "--write-tree", "--no-messages", String(parts[1]), tip], in: dir)
+                if merged.trimmingCharacters(in: .whitespacesAndNewlines) == parts[0] { return place.branch }
+            } catch {
+                // A merge with conflicts ends with 1. Anything else: this git cannot tell.
+                guard (error as? Failure)?.status == 1 else { return nil }
+            }
+        }
+        return nil
     }
 
     static func renameBranch(_ name: String, to newName: String, in dir: URL) async throws {

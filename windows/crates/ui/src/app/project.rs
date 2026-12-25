@@ -675,6 +675,17 @@ impl Project {
         }
     }
 
+    /// The window came back to the front with this project on screen, which is watched: read once more all the same, in
+    /// case a change was not told of (#202), its branches too. Not when that was done a moment ago.
+    pub fn look_again(&mut self) {
+        let just_read = self.last_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if self.polls || self.is_dormant || !self.has_loaded || just_read {
+            return;
+        }
+        self.graph_stale = true;
+        self.run_refresh(true);
+    }
+
     /// Whether the viewer is still closed (#87): nothing has been picked since, on the tab it was closed on. Picking a
     /// file anywhere, in a list, the tree or a search, or going to the other tab, ends it.
     pub fn viewer_stays_closed(&self) -> bool {
@@ -829,12 +840,18 @@ impl Project {
         self.jobs.spawn(
             move || {
                 let started = Instant::now();
-                let watcher = FileWatcher::new(&url, move |_, git_state_changed| {
+                let watcher = FileWatcher::new(&url, move |changes| {
                     poster.post(move |p: &mut Project| {
                         p.file_index_stale = true;
-                        if git_state_changed {
+                        if changes.git_state {
                             p.graph_stale = true;
                             p.log_stale |= !p.commits.is_empty();
+                        }
+                        if changes.ended && p.watch_generation == generation {
+                            // The folder went away, or the system watches a part of it only: looked at every few
+                            // seconds instead.
+                            p.stop_watching();
+                            p.polls = true;
                         }
                         p.schedule_refresh();
                     });
@@ -863,6 +880,12 @@ impl Project {
     #[cfg(test)]
     pub fn is_watched(&self) -> bool {
         self.watcher.is_some()
+    }
+
+    /// As if the last look at it was some time ago.
+    #[cfg(test)]
+    pub fn forget_last_look(&mut self) {
+        self.last_refresh = None;
     }
 
     pub fn stop_watching(&mut self) {
@@ -950,13 +973,13 @@ impl Project {
                             file_details::changed(fresh.changes.iter().chain(&p.status.changes), head_moved, &p.url, p.jobs.waker());
                         }
                         if fresh != *p.status {
-                            // Unwatched, a different status is the only sign that files came or went, or that HEAD
-                            // moved (a commit or a checkout in a terminal).
-                            if p.polls {
-                                p.file_index_stale = true;
-                                let moved = fresh.head_oid != p.status.head_oid || fresh.branch != p.status.branch;
-                                p.graph_stale |= moved && p.has_loaded;
-                                p.log_stale |= moved && !p.commits.is_empty();
+                            // Unwatched, a different status is the only sign that files came or went, or that a branch
+                            // moved (a commit, a checkout or a push in a terminal). Watched, it is one more: what the
+                            // system tells of changes is not always all of them (#202).
+                            p.file_index_stale = true;
+                            if fresh.moved_since(&p.status) {
+                                p.graph_stale |= p.has_loaded;
+                                p.log_stale |= !p.commits.is_empty();
                             }
                             p.status = fresh.into();
                             p.narrow();

@@ -10,7 +10,7 @@ use super::project::ProjectId;
 use super::{App, AppCallback, MenuItem, PlatformRequest};
 use crate::core::git::{self, Commit};
 use crate::core::history::{self, GitRef, RefKind};
-use crate::core::history_edits::{self, HeadMove, MergeOptions, MergeOutcome, ResetMode, StagedMerge, PROTECTED_BRANCHES};
+use crate::core::history_edits::{self, Deletion, HeadMove, MergeOptions, MergeOutcome, ResetMode, StagedMerge, PROTECTED_BRANCHES};
 use crate::core::ref_edits;
 use crate::core::lang::l;
 use crate::core::lf;
@@ -828,8 +828,8 @@ impl App {
         );
     }
 
-    /// Deletes a local branch; Undo in the toast brings it back. One whose commits are in no other branch is only
-    /// deleted once confirmed.
+    /// Deletes a local branch; Undo in the toast brings it back. One whose commits are in no other branch, nor their
+    /// changes in a main one, is only deleted once confirmed.
     pub fn delete_branch(&mut self, r: GitRef, id: ProjectId, force: bool) {
         if r.kind != RefKind::Local {
             return;
@@ -839,44 +839,29 @@ impl App {
             self.show_toast(lf!("{name} is checked out · check out another branch first", "{name} 正处于检出状态 · 请先检出别的分支"));
             return;
         }
-        enum Outcome {
-            Deleted,
-            Unmerged(Vec<Commit>),
-            Failed(String),
-        }
-        let (n, target) = (name.clone(), r.target.clone());
+        let n = name.clone();
         self.run_activity(
             lf!("Deleting {name}…", "正在删除 {name}…"),
             false,
             id,
-            move |dir, _| match history_edits::delete_branch(&n, force, dir) {
-                Ok(()) => Outcome::Deleted,
-                Err(e) if !force && history_edits::is_not_fully_merged(&e.message) => {
-                    // Its own commits: on it, and on no other branch.
-                    let exclude = format!("--exclude={n}");
-                    Outcome::Unmerged(history_edits::commits(&[&target, "--not", &exclude, "--branches", "--remotes"], dir, 200))
-                }
-                Err(e) => Outcome::Failed(e.message),
-            },
+            move |dir, _| history_edits::delete_branch(&n, force, dir),
             move |app, outcome| match outcome {
-                Outcome::Deleted => {
+                Ok(Deletion::Done { tip, changes_in }) => {
                     app.after_branches_changed(id);
-                    app.show_toast_action(lf!("Deleted {name}", "已删除 {name}"), l("Undo", "撤销"), move |app| app.restore_branch(r, id));
-                }
-                Outcome::Failed(message) => app.show_failure(lf!("Could not delete {name}", "无法删除 {name}"), &message, None),
-                Outcome::Unmerged(own) => {
-                    let message = if own.is_empty() {
-                        let into = r.upstream.clone();
-                        match into {
-                            Some(u) => lf!("Its commits are not in {u} yet. Delete it anyway?", "它的提交还不在 {u} 里。仍然删除？"),
-                            None => l("Its commits are not in the current branch yet. Delete it anyway?", "它的提交还不在当前分支里。仍然删除？"),
-                        }
-                    } else {
-                        l(
-                            "These commits are on no other branch. Delete it anyway? Undo in the toast brings it back.",
-                            "这些提交不在任何其他分支上。仍然删除？可以用提示里的“撤销”恢复。",
-                        )
+                    let text = match changes_in {
+                        Some(branch) => lf!("Deleted {name} · {branch} has its changes", "已删除 {name} · 它的改动已经在 {branch} 里"),
+                        None => lf!("Deleted {name}", "已删除 {name}"),
                     };
+                    // Back to where it was, which the list may not have known yet.
+                    let r = GitRef { target: tip, ..r };
+                    app.show_toast_action(text, l("Undo", "撤销"), move |app| app.restore_branch(r, id));
+                }
+                Err(e) => app.show_failure(lf!("Could not delete {name}", "无法删除 {name}"), &e, None),
+                Ok(Deletion::Unmerged(own)) => {
+                    let message = l(
+                        "These commits are on no other branch. Delete it anyway? Undo in the toast brings it back.",
+                        "这些提交不在任何其他分支上。仍然删除？可以用提示里的“撤销”恢复。",
+                    );
                     let mut request =
                         DialogRequest::new(DialogStyle::Destructive, Icon::Delete, lf!("{name} is not fully merged", "{name} 还没有完全合并"), l("Delete Anyway", "仍然删除"))
                             .message(message);

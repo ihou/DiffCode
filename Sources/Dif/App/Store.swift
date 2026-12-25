@@ -1131,6 +1131,7 @@ final class AppStore {
         // Asked for now: a computer that could not be reached is tried again (#13).
         if let target = project.url.sshTarget { SSH.retry(target) }
         project.invalidateFiles()
+        project.graphStale = true
         project.refresh()
         if project.tab == .log { project.loadLog(reset: true) }
         viewer.reload()

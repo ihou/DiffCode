@@ -534,8 +534,8 @@ extension AppStore {
         }
     }
 
-    /// Deletes a local branch; Undo in the toast brings it back. One whose commits are in no other branch is only
-    /// deleted once confirmed.
+    /// Deletes a local branch; Undo in the toast brings it back. One whose commits are in no other branch, nor their
+    /// changes in a main one, is only deleted once confirmed.
     func deleteBranch(_ ref: GitRef, in project: Project, force: Bool = false) {
         guard ref.kind == .local else { return }
         guard !ref.isHead else {
@@ -543,34 +543,31 @@ extension AppStore {
             return
         }
         runActivity(L("Deleting \(ref.shortName)…", "正在删除 \(ref.shortName)…"), in: project) { [weak self] in
-            let root = project.url
             do {
-                try await Git.deleteBranch(ref.shortName, force: force, in: root)
+                let result = try await Git.deleteBranch(ref.shortName, force: force, in: project.url)
                 guard let self else { return }
-                self.afterBranchesChanged(project)
-                self.showToast(L("Deleted \(ref.shortName)", "已删除 \(ref.shortName)"), action: ToastAction(title: L("Undo", "撤销")) { [weak self] in
-                    self?.restoreBranch(ref, in: project)
-                })
-            } catch {
-                guard let self else { return }
-                guard !force, Git.isNotFullyMerged((error as? Git.Failure)?.message ?? "") else {
-                    self.showFailure(L("Could not delete \(ref.shortName)", "无法删除 \(ref.shortName)"), error)
-                    return
+                switch result {
+                case .done(let tip, let changesIn):
+                    self.afterBranchesChanged(project)
+                    // Back to where it was, which the list may not have known yet.
+                    var ref = ref
+                    ref.target = tip
+                    let text = changesIn.map { L("Deleted \(ref.shortName) · \($0) has its changes", "已删除 \(ref.shortName) · 它的改动已经在 \($0) 里") }
+                        ?? L("Deleted \(ref.shortName)", "已删除 \(ref.shortName)")
+                    self.showToast(text, action: ToastAction(title: L("Undo", "撤销")) { [weak self, ref] in self?.restoreBranch(ref, in: project) })
+                case .unmerged(let own):
+                    var request = DialogRequest(style: .destructive, symbol: "trash",
+                                                title: L("\(ref.shortName) is not fully merged", "\(ref.shortName) 还没有完全合并"),
+                                                message: L("These commits are on no other branch. Delete it anyway? Undo in the toast brings it back.",
+                                                           "这些提交不在任何其他分支上。仍然删除？可以用提示里的“撤销”恢复。"),
+                                                confirmTitle: L("Delete Anyway", "仍然删除"))
+                    request.items = own.prefix(5).map { DialogRequest.Item(title: $0.subject, detail: $0.shortHash, symbol: "smallcircle.filled.circle") }
+                    request.hiddenCount = max(0, own.count - 5)
+                    request.onConfirm = { [weak self] in self?.deleteBranch(ref, in: project, force: true) }
+                    self.ask(request)
                 }
-                // Its own commits: on it, and on no other branch.
-                let own = await Git.commits(ref.target, "--not", "--exclude=\(ref.shortName)", "--branches", "--remotes", in: root, limit: 200)
-                var request = DialogRequest(style: .destructive, symbol: "trash",
-                                            title: L("\(ref.shortName) is not fully merged", "\(ref.shortName) 还没有完全合并"),
-                                            message: own.isEmpty
-                                                ? L("Its commits are not in \(ref.upstream ?? "the current branch") yet. Delete it anyway?",
-                                                    "它的提交还不在 \(ref.upstream ?? "当前分支") 里。仍然删除？")
-                                                : L("These commits are on no other branch. Delete it anyway? Undo in the toast brings it back.",
-                                                    "这些提交不在任何其他分支上。仍然删除？可以用提示里的“撤销”恢复。"),
-                                            confirmTitle: L("Delete Anyway", "仍然删除"))
-                request.items = own.prefix(5).map { DialogRequest.Item(title: $0.subject, detail: $0.shortHash, symbol: "smallcircle.filled.circle") }
-                request.hiddenCount = max(0, own.count - 5)
-                request.onConfirm = { [weak self] in self?.deleteBranch(ref, in: project, force: true) }
-                self.ask(request)
+            } catch {
+                self?.showFailure(L("Could not delete \(ref.shortName)", "无法删除 \(ref.shortName)"), error)
             }
         }
     }

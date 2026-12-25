@@ -726,15 +726,10 @@ final class HistoryEditTests: GitFixture {
         _ = try await commit("b.txt", "bee\nfeature\nunpushed\n", "Unpushed")
         let unpushedTip = try await output("rev-parse", "HEAD")
         try git("switch", "-q", "main")
-        do {
-            try await Git.deleteBranch("feature", force: false, in: root)
-            XCTFail("its last commit is on no other branch")
-        } catch {
-            XCTAssertTrue(Git.isNotFullyMerged(error.localizedDescription), error.localizedDescription)
-        }
-        let own = await Git.commits(unpushedTip, "--not", "--exclude=feature", "--branches", "--remotes", in: root)
+        guard case .unmerged(let own) = try await Git.deleteBranch("feature", force: false, in: root) else { return XCTFail("deleted") }
         XCTAssertEqual(own.map(\.subject), ["Unpushed"], "origin/feature has the first one")
-        try await Git.deleteBranch("feature", force: true, in: root)
+        let forced = try await Git.deleteBranch("feature", force: true, in: root)
+        XCTAssertEqual(forced, .done(tip: unpushedTip, changesIn: nil))
         let gone = try await output("branch", "--list", "feature")
         XCTAssertEqual(gone, "")
         try await Git.restoreBranch("feature", at: unpushedTip, upstream: "origin/feature", in: root)
@@ -742,6 +737,87 @@ final class HistoryEditTests: GitFixture {
         XCTAssertEqual(back, unpushedTip)
         let upstream = try await output("rev-parse", "--abbrev-ref", "feature@{upstream}")
         XCTAssertEqual(upstream, "origin/feature")
+    }
+
+    /// Two commits on feat/docs, and one of main's own since; main is checked out. Returns where the branch is.
+    private func forkDocs(_ start: String) async throws -> String {
+        try git("switch", "-q", "-C", "main", start)
+        try git("switch", "-q", "-c", "feat/docs")
+        _ = try await commit("a.txt", "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n", "One")
+        try write("logo.bin", "\0\u{1}one")
+        try git("add", "logo.bin")
+        let tip = try await commit("a.txt", "1\ntwo\n3\n4\n5\n6\n7\neight\n9\n", "Two")
+        try git("switch", "-q", "main")
+        _ = try await commit("b.txt", "b\n", "Other")
+        return tip
+    }
+
+    /// A branch is deleted without a question once nothing is lost by it, however it was merged (#203).
+    func testABranchGoesOnceItsChangesAreElsewhere() async throws {
+        let start = try await commit("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "Start")
+        try git("branch", "test")
+        func delete() async throws -> Git.Deletion { try await Git.deleteBranch("feat/docs", force: false, in: root) }
+        // Whether git can say what a merge would come to.
+        let canTell = (try? await Git.run(["merge-tree", "--write-tree", "HEAD", "HEAD"], in: root)) != nil
+
+        // Merged into main, with another branch checked out: the same commits are there.
+        var tip = try await forkDocs(start)
+        try git("merge", "-q", "--no-ff", "--no-edit", "feat/docs")
+        try git("switch", "-q", "test")
+        var result = try await delete()
+        XCTAssertEqual(result, .done(tip: tip, changesIn: nil))
+        guard canTell else { return }
+
+        // As one commit, and main has gone on since, on the same line too.
+        tip = try await forkDocs(start)
+        try git("merge", "-q", "--squash", "feat/docs")
+        try git("commit", "-q", "-m", "Docs")
+        _ = try await commit("a.txt", "1\n2 again\n3\n4\n5\n6\n7\neight\n9\n", "Later")
+        try git("switch", "-q", "test")
+        result = try await delete()
+        XCTAssertEqual(result, .done(tip: tip, changesIn: "main"))
+
+        // One after the other onto main.
+        tip = try await forkDocs(start)
+        try git("cherry-pick", "feat/docs~1", "feat/docs")
+        result = try await delete()
+        XCTAssertEqual(result, .done(tip: tip, changesIn: "main"))
+
+        // A server that merged it that way, and the branch checked out here has nothing of it.
+        tip = try await forkDocs(start)
+        try addRemote()
+        try git("merge", "-q", "--squash", "feat/docs")
+        try git("commit", "-q", "-m", "Docs")
+        try git("push", "-q", "origin", "main")
+        try git("reset", "-q", "--hard", "HEAD~1")
+        result = try await delete()
+        XCTAssertEqual(result, .done(tip: tip, changesIn: "origin/main"))
+        try git("remote", "remove", "origin")
+
+        // One that took its changes back: they are nowhere else, so it stays.
+        tip = try await forkDocs(start)
+        try git("switch", "-q", "feat/docs")
+        try git("revert", "--no-edit", "HEAD", "HEAD~1")
+        try git("switch", "-q", "main")
+        guard case .unmerged(let taken) = try await delete() else { return XCTFail("deleted, though it is all taken back") }
+        XCTAssertEqual(taken.count, 4)
+        try git("branch", "-D", "feat/docs")
+
+        // Only a part of it, or the same file changed another way: it stays too.
+        for wholeCommit in [true, false] {
+            tip = try await forkDocs(start)
+            if wholeCommit {
+                try git("cherry-pick", "feat/docs~1")
+            } else {
+                try git("checkout", "-q", "feat/docs", "--", "a.txt")
+                _ = try await commit("logo.bin", "\0\u{1}another", "Part")
+            }
+            guard case .unmerged(let own) = try await delete() else { return XCTFail("deleted, \(wholeCommit)") }
+            XCTAssertEqual(own.map(\.subject), ["Two", "One"])
+            let there = try await output("rev-parse", "feat/docs")
+            XCTAssertEqual(there, tip)
+            try git("branch", "-D", "feat/docs")
+        }
     }
 
     func testRenamingABranchKeepsWhatItFollows() async throws {

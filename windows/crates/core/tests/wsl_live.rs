@@ -146,8 +146,8 @@ fn a_distro_that_is_not_there_is_said_readably() {
 fn the_watcher_hears_a_change_on_the_share() {
     let scratch = Scratch::new("watch");
     let (tx, rx) = mpsc::channel();
-    let _watcher = watcher::FileWatcher::new(&scratch.0, move |paths, _| {
-        let _ = tx.send(paths);
+    let _watcher = watcher::FileWatcher::new(&scratch.0, move |changes| {
+        let _ = tx.send(changes);
     })
     .expect("watching the share");
     std::thread::sleep(Duration::from_millis(500));

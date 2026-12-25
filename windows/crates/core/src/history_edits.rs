@@ -123,10 +123,15 @@ pub fn remote_branches_containing(commit: &str, dir: &Path) -> Vec<String> {
 
 /// The commits `revisions` select ("a..b", or "x", "--not", "--branches"), newest first.
 pub fn commits(revisions: &[&str], dir: &Path, limit: usize) -> Vec<Commit> {
+    try_commits(revisions, dir, limit).unwrap_or_default()
+}
+
+/// `commits`, or why git could not tell.
+fn try_commits(revisions: &[&str], dir: &Path, limit: usize) -> Result<Vec<Commit>> {
     let mut args = vec!["log".to_string(), format!("--format={LOG_FORMAT}"), format!("--max-count={limit}")];
     args.extend(revisions.iter().map(|s| s.to_string()));
     args.push("--".into());
-    git::run(dir, args).map(|d| parse_log(&d)).unwrap_or_default()
+    Ok(parse_log(&git::run(dir, args)?))
 }
 
 /// How many commits `revisions` select; 0 when git cannot tell.
@@ -453,15 +458,100 @@ pub fn refused_for_local_changes(message: &str) -> bool {
 
 // MARK: Branches
 
-/// Deletes a local branch. Without `force`, git refuses one whose commits are on no other branch.
-pub fn delete_branch(name: &str, force: bool, dir: &Path) -> Result<()> {
-    git::run(dir, ["branch", if force { "-D" } else { "-d" }, name])?;
-    Ok(())
+/// What deleting a local branch came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// It is gone. `tip`: the commit it was at, to bring it back there. `changes_in`: the branch that has all it
+    /// changed, where that has other commits for it.
+    Done { tip: String, changes_in: Option<String> },
+    /// It is still there: these commits are on no other branch, newest first, and no main branch has their changes.
+    Unmerged(Vec<Commit>),
 }
 
-/// git refused to delete a branch because its commits would be lost.
-pub fn is_not_fully_merged(message: &str) -> bool {
-    message.contains("not fully merged")
+/// Deletes a local branch; without `force`, only when nothing is lost by it. git itself looks no further than the branch
+/// it follows, or the one checked out, and there for the same commits: a branch merged as one commit (squash) or rebased
+/// is not merged to it (#203).
+pub fn delete_branch(name: &str, force: bool, dir: &Path) -> Result<Deletion> {
+    let tip = git::run_string(dir, ["show-ref", "--verify", "--hash", &format!("refs/heads/{name}")])?.trim().to_string();
+    let mut changes_in = None;
+    if !force {
+        match git::run(dir, ["branch", "-d", name]) {
+            Ok(_) => return Ok(Deletion::Done { tip, changes_in }),
+            Err(e) if !e.message().contains("not fully merged") => return Err(e.into()),
+            Err(_) => {}
+        }
+        let own = try_commits(&[&tip, "--not", &format!("--exclude={name}"), "--branches", "--remotes"], dir, 200)?;
+        if !own.is_empty() {
+            changes_in = main_branch_with_changes_of(&tip, name, dir);
+            if changes_in.is_none() {
+                return Ok(Deletion::Unmerged(own));
+            }
+        }
+    }
+    git::run(dir, ["branch", "-D", name])?;
+    Ok(Deletion::Done { tip, changes_in })
+}
+
+/// The branches others are merged into, each as "refs/heads/main" and "main": the one checked out, the usual names, here
+/// and on the remotes, and what a remote has as its default. Never `but` itself, nor two at the same commit.
+fn main_branches(but: &str, dir: &Path) -> Vec<(String, String)> {
+    const USUAL: [&str; 5] = ["main", "master", "develop", "dev", "trunk"];
+    let format = "--format=%(objectname)%00%(refname)%00%(refname:short)%00%(symref)%00%(HEAD)";
+    let out = git::run_string(dir, ["for-each-ref", format, "refs/heads", "refs/remotes"]).unwrap_or_default();
+    let refs: Vec<Vec<&str>> = out.lines().map(|line| line.split('\0').collect()).filter(|parts: &Vec<&str>| parts.len() == 5).collect();
+    let defaults: Vec<&str> = refs.iter().map(|r| r[3]).filter(|to| !to.is_empty()).collect();
+    let mut found: Vec<(u8, &Vec<&str>)> = Vec::new();
+    for r in refs.iter().filter(|r| r[3].is_empty() && r[1].strip_prefix("refs/heads/") != Some(but)) {
+        let name = r[1].strip_prefix("refs/heads/").or_else(|| r[1].strip_prefix("refs/remotes/").and_then(|n| n.split_once('/')).map(|(_, n)| n));
+        let rank = match name {
+            _ if r[4] == "*" => 0,
+            Some(name) if USUAL.contains(&name) => 1 + u8::from(r[1].starts_with("refs/remotes/")),
+            _ if defaults.contains(&r[1]) => 2,
+            _ => continue,
+        };
+        found.push((rank, r));
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(_, r)| seen.insert(r[0]));
+    found.into_iter().take(8).map(|(_, r)| (r[1].to_string(), r[2].to_string())).collect()
+}
+
+/// The main branch that has everything the branch `name` changed up to `tip`, or had it before others went on from there:
+/// merging `tip` into it changes nothing. Needs git 2.38; none before that.
+fn main_branch_with_changes_of(tip: &str, name: &str, dir: &Path) -> Option<String> {
+    // Commits as "tree commit": first where the branches are now, then those since that may have brought the changes.
+    let log = |args: &[&str]| git::run_string(dir, [&["--literal-pathspecs", "log", "--format=%T %H"], args].concat()).unwrap_or_default();
+    let mains = main_branches(name, dir);
+    let mut places: Vec<(String, &str)> = mains.iter().map(|(branch, short)| (log(&["--max-count=1", branch, "--"]), short.as_str())).collect();
+    for (branch, short) in &mains {
+        let Ok(base) = git::run_string(dir, ["merge-base", branch, tip]) else { continue };
+        let Ok(changed) = git::run_string(dir, ["diff", "--name-only", "--no-renames", "-z", base.trim(), tip]) else { continue };
+        // As many of the files as fit on a command line.
+        let mut room = 8000;
+        let fits = |path: &&str| {
+            room -= path.len() as i32 + 3;
+            !path.is_empty() && room > 0
+        };
+        let paths: Vec<&str> = changed.split('\0').take_while(fits).collect();
+        if paths.is_empty() {
+            // What it changed it took back: that is nowhere else.
+            return None;
+        }
+        places.push((log(&[&["--max-count=40", &format!("{}..{branch}", base.trim()), "--"], &paths[..]].concat()), short));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let places = places.iter().flat_map(|(commits, short)| commits.lines().map(move |line| (line, *short))).filter(|(line, _)| seen.insert(*line));
+    for (line, short) in places.take(60) {
+        let (tree, commit) = line.split_once(' ')?;
+        match git::run_string(dir, ["merge-tree", "--write-tree", "--no-messages", commit, tip]) {
+            Ok(merged) if merged.trim() == tree => return Some(short.to_string()),
+            // A merge with conflicts ends with 1. Anything else: this git cannot tell.
+            Err(e) if e.status() != Some(1) => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn rename_branch(name: &str, new_name: &str, dir: &Path) -> Result<()> {
@@ -714,6 +804,106 @@ mod tests {
         assert_eq!(parsed[0].index, 2);
         assert_eq!(parsed[0].untracked.as_deref(), Some("untr"));
         assert_eq!(parsed[0].title(), "msg");
+    }
+
+    /// A branch is deleted without a question once nothing is lost by it, however it was merged (#203).
+    #[test]
+    fn a_branch_goes_once_its_changes_are_elsewhere() {
+        if !git::is_available() {
+            return;
+        }
+        // Two commits on feat/docs, and master with one of its own since.
+        let forked = || {
+            let dir = repo();
+            let root = dir.path().to_path_buf();
+            sh(&root, &["checkout", "-q", "-B", "master"]);
+            let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+            write("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+            sh(&root, &["add", "."]);
+            sh(&root, &["commit", "-q", "-m", "Start"]);
+            sh(&root, &["checkout", "-q", "-b", "feat/docs"]);
+            write("a.txt", "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n");
+            sh(&root, &["commit", "-q", "-am", "One"]);
+            write("a.txt", "1\ntwo\n3\n4\n5\n6\n7\neight\n9\n");
+            write("logo.bin", "\0\u{1}one");
+            sh(&root, &["add", "."]);
+            sh(&root, &["commit", "-q", "-m", "Two"]);
+            sh(&root, &["checkout", "-q", "master"]);
+            write("b.txt", "b\n");
+            sh(&root, &["add", "."]);
+            sh(&root, &["commit", "-q", "-m", "Other"]);
+            (dir, root)
+        };
+        let tip = |root: &Path| sh(root, &["rev-parse", "feat/docs"]).trim().to_string();
+        let there = |root: &Path| !sh(root, &["branch", "--list", "feat/docs"]).trim().is_empty();
+        let unmerged = |root: &Path| matches!(delete_branch("feat/docs", false, root).unwrap(), Deletion::Unmerged(_)) && there(root);
+        let done = |tip: String, branch: Option<&str>| Deletion::Done { tip, changes_in: branch.map(str::to_string) };
+        // Whether git can say what a merge would come to.
+        let can_tell = git::run(Path::new("."), ["merge-tree", "--write-tree", "HEAD", "HEAD"]).is_ok();
+
+        // Merged nowhere: only by force, and it says what would be lost.
+        let (_dir, root) = forked();
+        let at = tip(&root);
+        let Deletion::Unmerged(own) = delete_branch("feat/docs", false, &root).unwrap() else { panic!("deleted") };
+        assert_eq!(own.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Two", "One"]);
+        assert!(there(&root));
+        assert_eq!(delete_branch("feat/docs", true, &root).unwrap(), done(at.clone(), None));
+        assert!(!there(&root));
+        restore_branch("feat/docs", &at, None, &root).unwrap();
+        assert_eq!(tip(&root), at);
+        assert!(delete_branch("feat/none", false, &root).is_err());
+
+        // Merged into master, with another branch checked out: the same commits are there.
+        sh(&root, &["merge", "-q", "--no-ff", "--no-edit", "feat/docs"]);
+        sh(&root, &["checkout", "-q", "-b", "test", "HEAD~1"]);
+        assert_eq!(delete_branch("feat/docs", false, &root).unwrap(), done(at, None));
+
+        if !can_tell {
+            return;
+        }
+        // As one commit, and master has gone on since, on the same line too.
+        let (_dir, root) = forked();
+        let at = tip(&root);
+        sh(&root, &["merge", "-q", "--squash", "feat/docs"]);
+        sh(&root, &["commit", "-q", "-m", "Docs"]);
+        std::fs::write(root.join("a.txt"), "1\n2 again\n3\n4\n5\n6\n7\neight\n9\n").unwrap();
+        sh(&root, &["commit", "-q", "-am", "Later"]);
+        sh(&root, &["checkout", "-q", "-b", "test", "HEAD~2"]);
+        assert_eq!(delete_branch("feat/docs", false, &root).unwrap(), done(at, Some("master")));
+
+        // One after the other onto master.
+        let (_dir, root) = forked();
+        let at = tip(&root);
+        sh(&root, &["cherry-pick", "feat/docs~1", "feat/docs"]);
+        assert_eq!(delete_branch("feat/docs", false, &root).unwrap(), done(at, Some("master")));
+
+        // A server that merged it that way, and the branch checked out here has nothing of it.
+        let (_dir, root) = forked();
+        let at = tip(&root);
+        sh(&root, &["init", "-q", "--bare", ".git/server"]);
+        sh(&root, &["remote", "add", "origin", &root.join(".git/server").to_string_lossy()]);
+        sh(&root, &["merge", "-q", "--squash", "feat/docs"]);
+        sh(&root, &["commit", "-q", "-m", "Docs"]);
+        sh(&root, &["push", "-q", "origin", "master"]);
+        sh(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(delete_branch("feat/docs", false, &root).unwrap(), done(at, Some("origin/master")));
+
+        // Only the first of its commits, or the same files changed another way: it stays.
+        let (_dir, root) = forked();
+        sh(&root, &["cherry-pick", "feat/docs~1"]);
+        assert!(unmerged(&root));
+        let (_dir, root) = forked();
+        sh(&root, &["checkout", "feat/docs", "--", "a.txt"]);
+        std::fs::write(root.join("logo.bin"), "\0\u{1}another").unwrap();
+        sh(&root, &["add", "."]);
+        sh(&root, &["commit", "-q", "-m", "Part"]);
+        assert!(unmerged(&root));
+        // So does one that took its changes back: they are nowhere else.
+        let (_dir, root) = forked();
+        sh(&root, &["checkout", "-q", "feat/docs"]);
+        sh(&root, &["revert", "--no-edit", "HEAD", "HEAD~1"]);
+        sh(&root, &["checkout", "-q", "master"]);
+        assert!(unmerged(&root));
     }
 
     #[test]

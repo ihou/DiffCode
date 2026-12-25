@@ -2003,6 +2003,7 @@ impl App {
             crate::core::ssh::retry(&at.target);
         }
         p.invalidate_files();
+        p.graph_stale = true;
         p.refresh();
         if p.tab == ProjectTab::Log {
             p.load_log(true, 0, None);
@@ -3495,17 +3496,7 @@ impl Program for App {
             self.window_active = *active;
         }
         if let Some(Event::FocusChanged(true)) = &ui.event {
-            // Back from editing the theme file in use: its new colours.
-            self.themes.reload_if_changed();
-            // Back from installing Git: no need to look for the button.
-            if self.git_missing {
-                self.check_git_again();
-            }
-            for p in &mut self.projects {
-                p.poll_soon();
-            }
-            self.reorder_projects(Duration::from_millis(300), Duration::from_secs(2));
-            self.read_written_texts();
+            self.came_to_front();
         }
         if let Some(Event::FocusChanged(false)) = &ui.event {
             // Typing goes to the file when the window loses the keyboard, as the IDE does.
@@ -3737,6 +3728,24 @@ impl Program for App {
 }
 
 impl App {
+    /// The window came back to the front: what may have changed meanwhile is looked at.
+    pub(crate) fn came_to_front(&mut self) {
+        // Back from editing the theme file in use: its new colours.
+        self.themes.reload_if_changed();
+        // Back from installing Git: no need to look for the button.
+        if self.git_missing {
+            self.check_git_again();
+        }
+        for p in &mut self.projects {
+            p.poll_soon();
+        }
+        if let Some(p) = self.current_project_mut() {
+            p.look_again();
+        }
+        self.reorder_projects(Duration::from_millis(300), Duration::from_secs(2));
+        self.read_written_texts();
+    }
+
     /// The next moment something is due without an event: a search after typing stops.
     /// When the next frame is due if nothing happens: what `tick` asked for or a deadline of ours, whichever comes first.
     /// The next automatic fetch is minutes away, and a look at the terminals does not wait for it.

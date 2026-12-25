@@ -628,6 +628,41 @@ mod tests {
         wait(&mut app, "the new commit", |a| subjects(a).first().is_some_and(|s| s == "shop 4"));
     }
 
+    /// Notifications of changes can be lost (#202), which is what a project nobody watches comes to: coming back to the
+    /// window shows what changed all the same, and so do Refresh and the next look at the project's status.
+    #[test]
+    fn a_change_nobody_told_of_shows_in_a_docked_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &[("shop", 2)]);
+        let root = dir.path().join("shop");
+        git(dir.path(), &["init", "-q", "--bare", "shop.git"]);
+        git(&root, &["remote", "add", "origin", "../shop.git"]);
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "shop 3"]);
+        app.toggle_graph();
+        let main = |a: &App| a.git_graph.refs.iter().find(|r| r.name == "refs/heads/main").map(|r| (r.ahead, a.git_graph.unpushed.len()));
+        app.projects[0].refresh();
+        wait(&mut app, "one commit to push", |a| main(a) == Some((1, 1)) && a.projects[0].status.ahead == 1 && !a.projects[0].is_being_read());
+
+        // Pushed in a terminal: HEAD stays where it is, and only the count goes.
+        git(&root, &["push", "-q"]);
+        app.projects[0].refresh();
+        wait(&mut app, "nothing left to push", |a| main(a) == Some((0, 0)));
+
+        // A branch made elsewhere changes nothing in the status.
+        let lists = |a: &App, name: &str| a.git_graph.refs.iter().any(|r| r.short_name == name);
+        git(&root, &["branch", "one"]);
+        app.projects[0].forget_last_look();
+        app.came_to_front();
+        wait(&mut app, "the branch, back at the window", |a| lists(a, "one") && !a.projects[0].is_being_read());
+        // Looked at a moment ago: not again.
+        app.came_to_front();
+        assert!(!app.projects[0].is_being_read());
+        git(&root, &["branch", "two"]);
+        app.refresh_current();
+        wait(&mut app, "the branch, after Refresh", |a| lists(a, "two"));
+    }
+
     // The docked graph in place of the Log's commits (#179).
 
     /// Commits `files`, each with a line of its own for this commit, and returns the commit.
