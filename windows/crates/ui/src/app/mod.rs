@@ -2412,10 +2412,32 @@ impl App {
 
     /// Picks a file in the tree, its folders opened. One outside the folder the project is narrowed to is a click away.
     pub(super) fn locate(&mut self, id: ProjectId, path: &str) {
-        let Some(p) = self.project_mut(id) else { return };
-        if p.reveal_in_tree(path, true) {
+        let revealed = self.project_mut(id).is_some_and(|p| p.reveal_in_tree(path, true));
+        if revealed {
             return self.focus_tree();
         }
+        // Git ignoring a path says nothing about whether the tree can take you there: turn the listing on when that is
+        // what hides it, then open the folders above and pick the row, without asking the index whether it knows it.
+        let ignored = self
+            .project(id)
+            .and_then(|p| p.tree_index())
+            .is_some_and(|index| index.is_ignored_or_inside(path));
+        if ignored {
+            if !self.settings.show_ignored_files {
+                self.toggle_ignored_files();
+            }
+            if let Some(p) = self.project_mut(id) {
+                for directory in file_tree::ancestors(path) {
+                    p.tree_expanded.insert(directory);
+                }
+                let id_of_row = TreeRow::file_id(path);
+                p.tree_selected_id = Some(id_of_row.clone());
+                p.tree_reveal = true;
+                p.tree_flash = Some((id_of_row, std::time::Instant::now()));
+            }
+            return self.focus_tree();
+        }
+        let Some(p) = self.project_mut(id) else { return };
         let elsewhere = p.only_folder().filter(|folder| !one_folder::is_under(folder, path)).map(str::to_string);
         if let Some(folder) = elsewhere.filter(|_| p.tree_index().is_none_or(|index| index.contains(path))) {
             let path = path.to_string();

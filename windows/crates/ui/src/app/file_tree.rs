@@ -234,6 +234,23 @@ impl FileTreeIndex {
     }
 
     /// Whether a listed file is an ignored one.
+    /// Whether git ignores this path — itself, or because a folder above it is ignored (git names the folder, not each
+    /// file below it: `target/` is ignored, not every `.class` in it).
+    pub fn is_ignored_or_inside(&self, path: &str) -> bool {
+        if self.ignored_files.borrow().contains(path) {
+            return true;
+        }
+        let ignored = self.ignored_files.borrow();
+        let mut candidate = path;
+        while let Some(slash) = candidate.rfind('/') {
+            candidate = &candidate[..slash];
+            if ignored.contains(candidate) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_ignored_file(&self, path: &str) -> bool {
         self.ignored_files.borrow().contains(path)
     }
