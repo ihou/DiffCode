@@ -20,7 +20,7 @@ use crate::core::history::{GitRef, GraphRow, RefKind, RefLabel, Span};
 use crate::core::lang::l;
 use crate::core::lf;
 use crate::core::util::{branch_exact_text, branch_relative_text, commit_date_text, date_time_text};
-use crate::geom::{Color, Point, Rect};
+use crate::geom::{Color, Point, Rect, Size};
 use crate::icons::Icon;
 use crate::input::{Event, Key};
 use crate::layout::Region;
@@ -690,6 +690,35 @@ fn details_pane(app: &mut App, vs: &mut ViewState, ui: &mut Ui, rect: Rect) {
         return;
     };
     ui.label(Rect::new(header.x + tw + t.s(6.0), header.y, t.s(40.0), header.h), &count.to_string(), t.font(10.5), t.text3);
+    // The same three buttons the list on the left has: how these files are grouped, then all closed or all open.
+    {
+        let size = Size::new(t.s(22.0), t.s(20.0));
+        let cy = header.center().y;
+        let mut right = header.right();
+        let mut step = |ui: &mut Ui| {
+            right -= size.w;
+            let r = Rect::new(right, cy - size.h / 2.0, size.w, size.h);
+            right -= t.s(2.0);
+            r
+        };
+        let r = step(ui);
+        if icon_button(ui, Id::new("graph-unfold"), r, Icon::ArrowExpandAll, &l("Open every group", "展开所有分组"), true, false).clicked {
+            app.unfold_all_groups();
+        }
+        let r = step(ui);
+        if icon_button(ui, Id::new("graph-fold"), r, Icon::ArrowCollapseAll, &l("Close every group", "收起所有分组"), true, false).clicked {
+            app.fold_all_groups();
+        }
+        let (icon, tip) = match app.settings.grouping {
+            crate::app::change_tree::Grouping::Directory => (Icon::TextBulletListTree, l("Grouped by folders — click for a flat list", "按目录分组 — 点一下切成平铺")),
+            crate::app::change_tree::Grouping::Flat => (Icon::List, l("A flat list — click to group by modules", "平铺列表 — 点一下按模块分组")),
+            crate::app::change_tree::Grouping::Module => (Icon::Cube, l("Grouped by modules — click to group by folders", "按模块分组 — 点一下按目录分组")),
+        };
+        let r = step(ui);
+        if icon_button(ui, Id::new("graph-grouping"), r, icon, &tip, true, false).clicked {
+            app.cycle_grouping();
+        }
+    }
     let (rows, row_ids) = (&listing.rows, &listing.ids);
     let mut clicks = RowClicks::default();
     // Docked, the file whose diff is on screen beside them (#179).
@@ -697,7 +726,8 @@ fn details_pane(app: &mut App, vs: &mut ViewState, ui: &mut Ui, rect: Rect) {
     let on_screen = project.filter(|p| p.selected_commit_id.as_ref() == Some(&commit.hash)).and_then(|p| p.selected_commit_file_id.clone());
     let view = ListView::new(list_id, area, t.s(24.0), row_ids, on_screen.as_deref());
     let result = components::list(ui, vs.list(list_id.with("memory")), view, |ui, i, r, _, _| {
-        draw_change_row(ui, list_id, &rows[i], i, r, Some(""), None, &mut clicks);
+        let paths_hint = app.settings.grouping.is_flat().then_some("");
+        draw_change_row(ui, list_id, &rows[i], i, r, paths_hint, None, &mut clicks);
     });
     // The only rows that fold are the headers of the files set apart.
     if let Some(i) = clicks.chevron.or(result.double_clicked.filter(|i| rows[*i].file().is_none())) {
