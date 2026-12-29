@@ -695,17 +695,17 @@ fn details_pane(app: &mut App, vs: &mut ViewState, ui: &mut Ui, rect: Rect) {
         let size = Size::new(t.s(22.0), t.s(20.0));
         let cy = header.center().y;
         let mut right = header.right();
-        let mut step = |ui: &mut Ui| {
+        let mut step = || {
             right -= size.w;
             let r = Rect::new(right, cy - size.h / 2.0, size.w, size.h);
             right -= t.s(2.0);
             r
         };
-        let r = step(ui);
+        let r = step();
         if icon_button(ui, Id::new("graph-unfold"), r, Icon::ArrowExpandAll, &l("Open every group", "展开所有分组"), true, false).clicked {
             app.unfold_all_groups();
         }
-        let r = step(ui);
+        let r = step();
         if icon_button(ui, Id::new("graph-fold"), r, Icon::ArrowCollapseAll, &l("Close every group", "收起所有分组"), true, false).clicked {
             app.fold_all_groups();
         }
@@ -714,7 +714,7 @@ fn details_pane(app: &mut App, vs: &mut ViewState, ui: &mut Ui, rect: Rect) {
             crate::app::change_tree::Grouping::Flat => (Icon::List, l("A flat list — click to group by modules", "平铺列表 — 点一下按模块分组")),
             crate::app::change_tree::Grouping::Module => (Icon::Cube, l("Grouped by modules — click to group by folders", "按模块分组 — 点一下按目录分组")),
         };
-        let r = step(ui);
+        let r = step();
         if icon_button(ui, Id::new("graph-grouping"), r, icon, &tip, true, false).clicked {
             app.cycle_grouping();
         }
