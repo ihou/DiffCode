@@ -450,17 +450,21 @@ pub struct RowSet<'a> {
     files: HashSet<(bool, &'a str)>,
     groups: HashSet<&'a str>,
     folders: Vec<(&'a str, String)>,
+    /// A module's header: the section it is in, and the module (its first folder, "" for a file at the root).
+    modules: Vec<(&'a str, &'a str)>,
     files_apart: bool,
 }
 
 impl<'a> RowSet<'a> {
     pub fn new(ids: impl IntoIterator<Item = &'a String>, files_apart: bool) -> Self {
-        let mut set = RowSet { files: HashSet::new(), groups: HashSet::new(), folders: Vec::new(), files_apart };
+        let mut set = RowSet { files: HashSet::new(), groups: HashSet::new(), folders: Vec::new(), modules: Vec::new(), files_apart };
         for id in ids {
             if let Some(rest) = id.strip_prefix("f:") {
                 set.files.insert((rest.starts_with(STAGED_MARK), ChangeRow::path_of(id)));
             } else if let Some(group) = id.strip_prefix("g:") {
                 set.groups.insert(group);
+            } else if let Some((group, module)) = module_id(id) {
+                set.modules.push((group, module));
             } else if let Some((group, dir)) = directory_id(id) {
                 set.folders.push((group, format!("{dir}/")));
             }
@@ -470,7 +474,7 @@ impl<'a> RowSet<'a> {
 
     pub fn holds(&self, change: &FileChange) -> bool {
         // Files alone are asked for most, of every change at every frame: no need to know their groups then.
-        if self.groups.is_empty() && self.folders.is_empty() {
+        if self.groups.is_empty() && self.folders.is_empty() && self.modules.is_empty() {
             return self.is_picked(change);
         }
         self.holds_in(change, group_in(change, self.files_apart))
@@ -490,11 +494,24 @@ impl<'a> RowSet<'a> {
         let in_list = || is_apart && group.split_once('.').is_some_and(|(list, _)| self.groups.contains(list));
         // "c" is the single group of a commit's file list.
         let in_folder = |(g, prefix): &(&str, String)| (*g == group || *g == "c" && !is_apart) && change.path.starts_with(prefix.as_str());
-        in_list() || self.folders.iter().any(in_folder)
+        let in_module = |(g, module): &(&str, &str)| {
+            *g == group
+                && if module.is_empty() {
+                    !change.path.contains('/')
+                } else {
+                    change.path.starts_with(&format!("{module}/"))
+                }
+        };
+        in_list() || self.folders.iter().any(in_folder) || self.modules.iter().any(in_module)
     }
 }
 
 /// "d:<group>:<dir>" → (group, dir).
+/// A module's header id: "<section>.m:<module>".
+pub fn module_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once(".m:")
+}
+
 pub(super) fn directory_id(id: &str) -> Option<(&str, &str)> {
     let rest = id.strip_prefix("d:")?;
     rest.split_once(':')
@@ -517,6 +534,22 @@ pub fn ancestors(path: &str, collapsed: &HashSet<String>, kind: Option<ApartKind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module's header stands for the files under it — the tick beside it needs them.
+    #[test]
+    fn a_modules_header_holds_its_own_files() {
+        let changes = vec![
+            fc("linksight-ws-sql/A.java", ChangeKind::Modified),
+            fc("linksight-ws-sql/B.java", ChangeKind::Modified),
+            fc("linksight-ws-web/A.java", ChangeKind::Modified),
+            fc("root.md", ChangeKind::Modified),
+        ];
+        let ids: HashSet<String> = ["changes.m:linksight-ws-sql".to_string()].into_iter().collect();
+        let files: Vec<String> = files_for(&ids, &changes, false).into_iter().map(|c| c.path).collect();
+        assert_eq!(files, ["linksight-ws-sql/A.java", "linksight-ws-sql/B.java"]);
+        let root: HashSet<String> = ["changes.m:".to_string()].into_iter().collect();
+        assert_eq!(files_for(&root, &changes, false).len(), 1);
+    }
 
     fn fc(path: &str, kind: ChangeKind) -> FileChange {
         FileChange::new(path, None, kind)
