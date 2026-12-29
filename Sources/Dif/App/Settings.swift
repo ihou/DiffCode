@@ -173,6 +173,8 @@ final class Settings {
     var foldUnchanged: Bool
     var foldContext: Int
     var flatList: Bool
+    /// How a list of changed files is laid out: folders (the default), one row each, or the repository's modules.
+    var grouping: ChangeTree.Grouping
     /// What is typed over a list of files is a regular expression (#213).
     var filtersByPattern: Bool
     /// The tests and the images of a list of files under headers of their own (`FilesApart`). Saved as "testsApart": it was
@@ -364,6 +366,10 @@ final class Settings {
         foldContext = min(Self.foldContextRange.upperBound,
                           max(Self.foldContextRange.lowerBound, defaults.object(forKey: "foldContext") as? Int ?? 3))
         flatList = defaults.bool(forKey: "flatList")
+        // "flatList" came first, then the three-way choice: an old setting still means flat.
+        let flatNow = defaults.bool(forKey: "flatList")
+        grouping = (defaults.string(forKey: "grouping").flatMap(ChangeTree.Grouping.init(rawValue:)))
+            ?? (flatNow ? .flat : .directory)
         filtersByPattern = defaults.bool(forKey: "filtersByPattern")
         filesApart = defaults.bool(forKey: "testsApart")
         seenTips = Set(defaults.stringArray(forKey: "seenTips") ?? [])
@@ -465,6 +471,7 @@ final class Settings {
         defaults.set(foldUnchanged, forKey: "foldUnchanged")
         defaults.set(foldContext, forKey: "foldContext")
         defaults.set(flatList, forKey: "flatList")
+        defaults.set(grouping.rawValue, forKey: "grouping")
         defaults.set(filtersByPattern, forKey: "filtersByPattern")
         defaults.set(filesApart, forKey: "testsApart")
         defaults.set(seenTips.sorted(), forKey: "seenTips")

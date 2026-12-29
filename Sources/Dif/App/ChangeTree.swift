@@ -76,8 +76,22 @@ enum ChangeTree {
     ///   - splitUnversioned: show untracked files under their own "Unversioned Files" header, as IntelliJ does.
     ///   - filesApart: the tests and the images come last, each under a header of their own (`FilesApart`). In the
     ///     staging-area mode each of its lists has them at its own end, as what a commit takes is what is under "Staged".
+    /// How a list of changed files is laid out: a tree of folders, one row each, or under the repository's modules.
+    enum Grouping: String, CaseIterable {
+        case directory, flat, module
+
+        var isFlat: Bool { self == .flat }
+    }
+
     static func rows(from: String = "", changes: [FileChange], flat: Bool, collapsed: Set<String>, filter: FileFilter,
                      splitUnversioned: Bool, filesApart: Bool = false) -> [ChangeRow] {
+        rows(from: from, changes: changes, grouping: flat ? .flat : .directory, collapsed: collapsed, filter: filter,
+             splitUnversioned: splitUnversioned, filesApart: filesApart)
+    }
+
+    static func rows(from: String = "", changes: [FileChange], grouping: Grouping, collapsed: Set<String>, filter: FileFilter,
+                     splitUnversioned: Bool, filesApart: Bool = false) -> [ChangeRow] {
+        let flat = grouping.isFlat
         let visible = passing(changes, filter, from: from)
 
         // The staging-area mode (#35) lists what is staged first, then what is not.
@@ -86,7 +100,7 @@ enum ChangeTree {
             ? [("staged", L("Staged", "已暂存")), ("changes", L("Unstaged", "未暂存")), ("unversioned", L("Unversioned Files", "未跟踪文件"))]
             : [("changes", L("Changes", "变更")), ("unversioned", L("Unversioned Files", "未跟踪文件"))]
         func files(_ files: [FileChange], _ key: String, depth: Int) -> [ChangeRow] {
-            build(files, group: key, depth: depth, flat: flat, collapsed: collapsed, from: from)
+            build(files, group: key, depth: depth, grouping: grouping, collapsed: collapsed, from: from)
         }
         /// The files of a list that stay in it, then those set apart.
         func divided(_ list: [FileChange], _ key: String, prefix: String, depth: Int) -> [ChangeRow] {
@@ -98,12 +112,12 @@ enum ChangeTree {
             }
         }
         guard filesApart else {
-            return splitUnversioned ? grouped(visible, groups, flat: flat, collapsed: collapsed, from: from, by: group(of:)) : files(visible, "c", depth: 0)
+            return splitUnversioned ? grouped(visible, groups, grouping: grouping, collapsed: collapsed, from: from, by: group(of:)) : files(visible, "c", depth: 0)
         }
         guard splitUnversioned else { return divided(visible, "c", prefix: "", depth: 0) }
         guard staging else {
             groups += ApartKind.allCases.map { ($0.rawValue, title(of: $0)) }
-            return grouped(visible, groups, flat: flat, collapsed: collapsed, from: from) { group(of: $0, filesApart: true) }
+            return grouped(visible, groups, grouping: grouping, collapsed: collapsed, from: from) { group(of: $0, filesApart: true) }
         }
         return groups.flatMap { key, title in
             let list = visible.filter { group(of: $0) == key }
@@ -129,7 +143,7 @@ enum ChangeTree {
     static func sideRows(changes: [FileChange], flat: Bool, collapsed: Set<String>, filter: FileFilter) -> [ChangeRow] {
         let visible = passing(changes, filter)
         let groups = [("differ", L("Different", "内容不同")), ("left", L("Only on the Left", "只在左侧")), ("right", L("Only on the Right", "只在右侧"))]
-        return grouped(visible, groups, flat: flat, collapsed: collapsed, from: "", by: side(of:))
+        return grouped(visible, groups, grouping: flat ? .flat : .directory, collapsed: collapsed, from: "", by: side(of:))
     }
 
     private static func side(of change: FileChange) -> String {
@@ -142,12 +156,55 @@ enum ChangeTree {
         return passing(changes, filter).filter { rows.holds($0, in: side(of: $0)) }
     }
 
-    private static func grouped(_ visible: [FileChange], _ groups: [(String, String)], flat: Bool, collapsed: Set<String>,
+    /// The files under the repository's modules: the first folder of a path is the module, a file at the root sits under
+    /// the repository itself. Inside a module they are one row each — what was done to a module, not where.
+    private static func buildModules(_ changes: [FileChange], depth: Int, collapsed: Set<String>) -> [ChangeRow] {
+        var order: [String] = []
+        var files: [String: [FileChange]] = [:]
+        for change in changes {
+            let module = change.path.contains("/") ? String(change.path.prefix(while: { $0 != "/" })) : ""
+            if files[module] == nil { order.append(module) }
+            files[module, default: []].append(change)
+        }
+        var out: [ChangeRow] = []
+        for module in order.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+            let list = (files[module] ?? []).sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            let id = "m:" + module, expanded = !collapsed.contains(id)
+            let title = module.isEmpty ? L("Repository root", "仓库根目录") : module
+            out.append(ChangeRow(id: id, depth: depth, kind: .group(title: title, count: list.count), isExpanded: expanded))
+            if expanded {
+                out += list.map { ChangeRow(id: ChangeRow.fileID($0), depth: depth + 1, kind: .file($0), isExpanded: true) }
+            }
+        }
+        return out
+    }
+
+    /// The keys of every group a list would have, so a caller can close them all without laying it out.
+    static func groupKeys(changes: [FileChange], grouping: Grouping) -> [String] {
+        switch grouping {
+        case .flat: return []
+        case .module:
+            return Array(Set(changes.map { "m:" + ($0.path.contains("/") ? String($0.path.prefix(while: { c in c != "/" })) : "") }))
+        case .directory:
+            var keys: Set<String> = []
+            for change in changes {
+                var path = ""
+                let parts = change.path.split(separator: "/")
+                for part in parts.dropLast() {
+                    path = path.isEmpty ? String(part) : path + "/" + part
+                    keys.insert(path)
+                }
+            }
+            return Array(keys)
+        }
+    }
+
+    private static func grouped(_ visible: [FileChange], _ groups: [(String, String)], grouping: Grouping, collapsed: Set<String>,
                                 from: String, by group: (FileChange) -> String) -> [ChangeRow] {
         groups.flatMap { key, title in
             let list = visible.filter { group($0) == key }
             return section(key, title, list, collapsed: collapsed) {
-                build(list, group: key, depth: 1, flat: flat, collapsed: collapsed, from: from)
+                build(list, group: key, depth: 1, grouping: grouping, collapsed: collapsed, from: from)
             }
         }
     }
@@ -161,8 +218,12 @@ enum ChangeTree {
         return expanded ? [header] + rows() : [header]
     }
 
-    private static func build(_ changes: [FileChange], group: String, depth: Int, flat: Bool, collapsed: Set<String>,
+    private static func build(_ changes: [FileChange], group: String, depth: Int, grouping: Grouping, collapsed: Set<String>,
                               from: String) -> [ChangeRow] {
+        if grouping == .module {
+            return buildModules(changes, depth: depth, collapsed: collapsed)
+        }
+        let flat = grouping.isFlat
         if flat {
             return changes
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

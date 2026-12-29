@@ -314,10 +314,14 @@ extension AppStore {
             AppCommand(id: "view.markdown", title: L("Switch Markdown View: Rendered / Side by Side / Source", "切换 Markdown 视图：渲染 / 并排 / 源码"),
                        symbol: "doc.richtext", group: .view, key: "m", modifiers: [.command, .shift],
                        isEnabled: { viewer.markdownMode != nil }) { viewer.cycleMarkdownMode() },
-            AppCommand(id: "view.flat", title: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), symbol: "list.bullet", group: .view) { [weak self] in
-                guard let self else { return }
-                self.settings.flatList.toggle()
-                self.settings.save()
+            AppCommand(id: "view.grouping", title: L("Group Files: Folders, Flat, or Modules", "文件分组：目录 / 平铺 / 模块"), symbol: "list.bullet", group: .view) { [weak self] in
+                self?.cycleGrouping()
+            },
+            AppCommand(id: "view.foldList", title: L("Collapse the File Groups", "收起文件分组"), symbol: "arrow.down.right.and.arrow.up.left", group: .view) { [weak self] in
+                self?.foldAllGroups()
+            },
+            AppCommand(id: "view.unfoldList", title: L("Expand the File Groups", "展开文件分组"), symbol: "arrow.up.left.and.arrow.down.right", group: .view) { [weak self] in
+                self?.unfoldAllGroups()
             },
             AppCommand(id: "view.testsApart", title: L("Group Tests and Images Separately", "测试和图片单独分组"), symbol: "testtube.2", group: .view) { [weak self] in
                 self?.toggleFilesApart()

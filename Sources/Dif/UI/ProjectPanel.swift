@@ -5,6 +5,22 @@ struct ProjectPanel: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
 
+    private var groupingSymbol: String {
+        switch store.settings.grouping {
+        case .directory: "list.bullet.indent"
+        case .flat: "list.bullet"
+        case .module: "shippingbox"
+        }
+    }
+
+    private var groupingHelp: String {
+        switch store.settings.grouping {
+        case .directory: L("Grouped by folders — click for a flat list", "按目录分组 — 点一下切成平铺")
+        case .flat: L("A flat list — click to group by modules", "平铺列表 — 点一下按模块分组")
+        case .module: L("Grouped by modules — click to group by folders", "按模块分组 — 点一下按目录分组")
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             tabs
@@ -97,10 +113,15 @@ struct ProjectPanel: View {
                 FilesApartButton()
             }
             if most, !files {
-                IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
-                           help: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), size: 12) {
-                    store.settings.flatList.toggle()
-                    store.settings.save()
+                // The three ways the list can be laid out, one after another; the help names what comes next.
+                IconButton(symbol: groupingSymbol, help: groupingHelp, size: 12) {
+                    store.cycleGrouping()
+                }
+                IconButton(symbol: "arrow.down.right.and.arrow.up.left", help: L("Close every group", "收起所有分组"), size: 12) {
+                    store.foldAllGroups()
+                }
+                IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: L("Open every group", "展开所有分组"), size: 12) {
+                    store.unfoldAllGroups()
                 }
             }
             // With the viewer hidden, the layout button comes here when this header is the top right one (#43).

@@ -646,6 +646,22 @@ private struct CommitDetailsPane: View {
         .padding(.vertical, 10)
     }
 
+    private var groupingSymbol: String {
+        switch store.settings.grouping {
+        case .directory: "list.bullet.indent"
+        case .flat: "list.bullet"
+        case .module: "shippingbox"
+        }
+    }
+
+    private var groupingHelp: String {
+        switch store.settings.grouping {
+        case .directory: L("Grouped by folders — click for a flat list", "按目录分组 — 点一下切成平铺")
+        case .flat: L("A flat list — click to group by modules", "平铺列表 — 点一下按模块分组")
+        case .module: L("Grouped by modules — click to group by folders", "按模块分组 — 点一下按目录分组")
+        }
+    }
+
     @ViewBuilder
     private func files(_ commit: Commit, details: GitGraphModel.Details?) -> some View {
         HStack(spacing: 6) {
@@ -654,11 +670,15 @@ private struct CommitDetailsPane: View {
                 .foregroundStyle(Color.difText3)
             if let details { Text("\(details.files.count)").font(.ui(size: 10.5)).foregroundStyle(Color.difText3) }
             Spacer(minLength: 0)
+            // The same three the list on the left has: how these files are grouped, then all closed or all open.
+            IconButton(symbol: groupingSymbol, help: groupingHelp, size: 11) { store.cycleGrouping() }
+            IconButton(symbol: "arrow.down.right.and.arrow.up.left", help: L("Close every group", "收起所有分组"), size: 11) { store.foldAllGroups() }
+            IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: L("Open every group", "展开所有分组"), size: 11) { store.unfoldAllGroups() }
         }
         .padding(.horizontal, 12)
         .frame(height: UI.s(26))
         if let details {
-            let rows = ChangeTree.rows(changes: details.files, flat: true, collapsed: model.folded, filter: "",
+            let rows = ChangeTree.rows(changes: details.files, grouping: store.settings.grouping, collapsed: model.folded, filter: "",
                                        splitUnversioned: false, filesApart: store.settings.filesApart && details.isMixed)
             // Docked, the file whose diff is on screen beside them (#179).
             let onScreen = docked ? store.currentProject.flatMap { store.fileOnScreen(of: commit, in: $0) } : nil

@@ -1435,6 +1435,39 @@ final class AppStore {
         detailsArrived += 1
     }
 
+    /// The three ways a list of changed files is laid out, one after another: folders, one row each, the modules.
+    func cycleGrouping() {
+        settings.grouping = switch settings.grouping {
+        case .directory: .flat
+        case .flat: .module
+        case .module: .directory
+        }
+        settings.flatList = settings.grouping == .flat
+        settings.save()
+        for project in projects {
+            project.collapsed = ChangeTree.apartHeaders
+        }
+        gitGraph.folded = ChangeTree.apartHeaders
+    }
+
+    /// Closes every group of the lists on screen: the project's, and a commit's files in the graph.
+    func foldAllGroups() {
+        if let project = currentProject {
+            let keys = ChangeTree.groupKeys(changes: project.listed, grouping: settings.grouping)
+            project.collapsed = ChangeTree.apartHeaders.union(keys)
+        }
+        gitGraph.folded = ChangeTree.apartHeaders
+        if let details = gitGraph.details {
+            gitGraph.folded.formUnion(ChangeTree.groupKeys(changes: details.files, grouping: settings.grouping))
+        }
+    }
+
+    /// Opens them all again.
+    func unfoldAllGroups() {
+        currentProject?.collapsed = ChangeTree.apartHeaders
+        gitGraph.folded = ChangeTree.apartHeaders
+    }
+
     /// Shows the files `.gitignore` leaves out in the file tree, or hides them again (#24, #34).
     func toggleIgnoredFiles() {
         settings.showIgnoredFiles.toggle()
