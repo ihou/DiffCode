@@ -329,7 +329,9 @@ pub(super) fn draw_file_row(
         RowKind::Group { title, count } => {
             chevron(ui, &mut x, clicks);
             tick(ui, &mut x, clicks);
-            let font = t.font_w(12.0, Weight::Semibold);
+            // A regular weight: the Windows font backend draws a semibold it has no face for twice over, which read as a
+            // ghost of the first letters on a long module name.
+            let font = t.font(12.0);
             let w = ui.text_width(title, font).ceil().min((right - x).max(0.0));
             ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), title, font, t.text, Align::Left, Overflow::Ellipsis);
             x += w + gap;

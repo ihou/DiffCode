@@ -302,7 +302,7 @@ fn by_name(a: &FileChange, b: &FileChange) -> std::cmp::Ordering {
 
 fn build(changes: &[&FileChange], group: &str, depth: usize, grouping: Grouping, collapsed: &HashSet<String>, from: &str) -> Vec<ChangeRow> {
     if grouping == Grouping::Module {
-        return build_modules(changes, depth, collapsed);
+        return build_modules(changes, group, depth, collapsed);
     }
     let flat = grouping.is_flat();
     if flat {
@@ -334,7 +334,7 @@ fn build(changes: &[&FileChange], group: &str, depth: usize, grouping: Grouping,
 
 /// The files under the repository's modules: the first folder of a path is the module, a file at the root sits under the
 /// repository itself. Inside a module the files are listed one by one — what was done to a module, not where.
-fn build_modules(changes: &[&FileChange], depth: usize, collapsed: &HashSet<String>) -> Vec<ChangeRow> {
+fn build_modules(changes: &[&FileChange], group: &str, depth: usize, collapsed: &HashSet<String>) -> Vec<ChangeRow> {
     let mut groups: Vec<(String, Vec<&FileChange>)> = Vec::new();
     for change in changes {
         let module = if change.path.contains('/') { change.path.split('/').next().unwrap_or("").to_string() } else { String::new() };
@@ -347,7 +347,8 @@ fn build_modules(changes: &[&FileChange], depth: usize, collapsed: &HashSet<Stri
     let mut out = Vec::new();
     for (module, mut files) in groups {
         files.sort_by(|a, b| by_name(a, b));
-        let id = format!("m:{module}");
+        // The section a module sits in is part of its id: "changes" and "unversioned" both hold such a header.
+        let id = format!("{group}.m:{module}");
         let expanded = !collapsed.contains(&id);
         let title = if module.is_empty() { l("Repository root", "仓库根目录").to_string() } else { module.clone() };
         out.push(ChangeRow { id: id.clone(), depth, kind: RowKind::Group { title, count: files.len() }, expanded });
