@@ -191,10 +191,10 @@ struct ChangesList: View {
 
     var body: some View {
         let part = project.changesPart
-        let key = ListingKey(parts: [part], flat: store.settings.flatList, filter: project.fileFilter)
+        let key = ListingKey(parts: [part], flat: store.settings.grouping.isFlat, grouping: store.settings.grouping, filter: project.fileFilter)
         let from = project.listedFrom
         let listing = kept.value(for: key) {
-            ChangeListing(rows: ChangeTree.rows(from: from, changes: project.shown, flat: key.flat, collapsed: part.collapsed, filter: key.filter,
+            ChangeListing(rows: ChangeTree.rows(from: from, changes: project.shown, grouping: key.grouping, collapsed: part.collapsed, filter: key.filter,
                                                 splitUnversioned: true, filesApart: part.filesApart),
                           files: [FilesByPlace(changes: project.shown, filter: key.filter, split: true, from: from, filesApart: part.filesApart)])
         }
@@ -708,10 +708,10 @@ struct ComparisonList: View {
 
     var body: some View {
         let part = project.comparePart
-        let key = ListingKey(parts: [part], flat: store.settings.flatList, filter: project.fileFilter)
+        let key = ListingKey(parts: [part], flat: store.settings.grouping.isFlat, grouping: store.settings.grouping, filter: project.fileFilter)
         let from = project.comparedFrom, leftOut = project.compareLeftOut.count
         let rows = kept.value(for: key) {
-            ChangeListing(rows: ChangeTree.rows(from: from, changes: project.comparedShown, flat: key.flat, collapsed: part.collapsed,
+            ChangeListing(rows: ChangeTree.rows(from: from, changes: project.comparedShown, grouping: key.grouping, collapsed: part.collapsed,
                                                 filter: key.filter, splitUnversioned: true, filesApart: part.filesApart))
         }.rows
         VStack(spacing: 0) {
@@ -1930,9 +1930,9 @@ private struct CommitDetail: View {
 
     var body: some View {
         let part = project.commitPart
-        let key = ListingKey(parts: [part], flat: store.settings.flatList)
+        let key = ListingKey(parts: [part], flat: store.settings.grouping.isFlat, grouping: store.settings.grouping)
         let rows = kept.value(for: key) {
-            ChangeListing(rows: ChangeTree.rows(from: part.from, changes: project.commitFiles, flat: key.flat, collapsed: part.collapsed,
+            ChangeListing(rows: ChangeTree.rows(from: part.from, changes: project.commitFiles, grouping: key.grouping, collapsed: part.collapsed,
                                                 filter: "", splitUnversioned: false, filesApart: part.filesApart))
         }.rows
         let shows = store.settings.logDetails

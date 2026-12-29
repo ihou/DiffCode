@@ -141,7 +141,7 @@ extension AppStore {
             part.title = groupHeading(project, in: folder)
             part.onlyConflicts = false
             return part
-        }, flat: settings.flatList, filter: groupFileFilter, folded: groupFolded)
+        }, flat: settings.grouping.isFlat, grouping: settings.grouping, filter: groupFileFilter, folded: groupFolded)
     }
 
     func groupListing(_ members: [GroupChangeTree.Member]) -> ChangeListing {

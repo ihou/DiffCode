@@ -66,7 +66,7 @@ final class ChangeListingTests: XCTestCase {
         let kept = Kept<ListingKey, Int>()
         var made = 0
         func rows(filter: FileFilter = "") -> Int {
-            kept.value(for: ListingKey(parts: [project.changesPart], flat: false, filter: filter)) { made += 1; return made }
+            kept.value(for: ListingKey(parts: [project.changesPart], flat: false, grouping: false ? .flat : .directory, filter: filter)) { made += 1; return made }
         }
         XCTAssertEqual(rows(), 1)
         XCTAssertEqual(rows(), 1)

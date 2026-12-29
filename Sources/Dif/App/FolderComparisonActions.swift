@@ -31,7 +31,7 @@ final class FolderComparisonModel {
     private static let listID = UUID()
 
     func listingKey(flat: Bool) -> ListingKey {
-        ListingKey(parts: [.init(project: Self.listID, version: version, collapsed: collapsed)], flat: flat, filter: fileFilter)
+        ListingKey(parts: [.init(project: Self.listID, version: version, collapsed: collapsed)], flat: flat, grouping: flat ? .flat : .directory, filter: fileFilter)
     }
 
     var selectedChange: FileChange? {

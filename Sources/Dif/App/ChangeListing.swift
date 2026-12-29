@@ -33,6 +33,8 @@ struct ListingKey: Equatable {
 
     var parts: [Part]
     var flat: Bool
+    /// Folders, one row each, or the repository's modules.
+    var grouping: ChangeTree.Grouping
     var filter: FileFilter = ""
     /// The headers of repositories folded in a group's list (#32).
     var folded: Set<String> = []

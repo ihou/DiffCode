@@ -649,6 +649,13 @@ enum DebugHooks {
         case "sidebar": store.toggleSidebar()
         case "locate": store.locateInTree()
         case "expand": store.currentProject?.treeExpanded.insert(argument)
+        case "grouping":
+            // "grouping:directory|flat|module": how the lists of changed files are laid out.
+            if let g = ChangeTree.Grouping(rawValue: argument) {
+                store.settings.grouping = g
+                store.settings.flatList = g == .flat
+                store.settings.save()
+            }
         case "tree":
             // "tree:app/src/Main.kt" selects a file row, as a click would.
             if let project = store.currentProject {

@@ -68,11 +68,11 @@ final class FileFilterTests: XCTestCase {
         store.settings.filtersByPattern = false
         (project.filter, project.treeFilter, store.groupFilter) = ("a.c", "a.c", "a.c")
         XCTAssertEqual([project.fileFilter, project.treeFileFilter, store.groupFileFilter], ["a.c", "a.c", "a.c"])
-        let key = ListingKey(parts: [], flat: true, filter: project.fileFilter)
+        let key = ListingKey(parts: [], flat: true, grouping: true ? .flat : .directory, filter: project.fileFilter)
         store.togglePatternFilter()
         let pattern = FileFilter("a.c", isPattern: true)
         XCTAssertEqual([project.fileFilter, project.treeFileFilter, store.groupFileFilter], [pattern, pattern, pattern])
-        XCTAssertNotEqual(ListingKey(parts: [], flat: true, filter: project.fileFilter), key, "the rows are made again")
+        XCTAssertNotEqual(ListingKey(parts: [], flat: true, grouping: true ? .flat : .directory, filter: project.fileFilter), key, "the rows are made again")
         XCTAssertTrue(Settings().filtersByPattern, "kept for the next launch")
         store.togglePatternFilter()
         XCTAssertFalse(Settings().filtersByPattern)
