@@ -62,6 +62,8 @@ impl<T> DerefMut for Versioned<T> {
 pub struct ListingKey {
     pub parts: Vec<ListingPart>,
     pub flat: bool,
+    /// Folder tree, one row each, or the repository's modules.
+    pub grouping: crate::app::change_tree::Grouping,
     pub filter: FileFilter,
     /// The headers of repositories folded in a group's list (#32).
     pub folded: HashSet<String>,

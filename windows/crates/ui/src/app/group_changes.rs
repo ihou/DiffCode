@@ -82,7 +82,7 @@ pub fn rows(members: &[Member], flat: bool, folded: &HashSet<String>, filter: &F
             collapsed.remove("g:changes");
         }
         let mut apart = false;
-        for row in change_tree::rows_from(m.from, m.changes, flat, &collapsed, filter, true, m.files_apart) {
+        for row in change_tree::rows_from(m.from, m.changes, crate::app::change_tree::of_flat(flat), &collapsed, filter, true, m.files_apart) {
             if row.id == "g:changes" && !staging {
                 continue;
             }
@@ -229,7 +229,8 @@ impl App {
         };
         ListingKey {
             parts: self.group_projects(folder).into_iter().filter_map(part).collect(),
-            flat: self.settings.flat_list,
+            flat: self.settings.grouping.is_flat(),
+            grouping: self.settings.grouping,
             filter: filter.clone(),
             folded: self.group_folded.clone(),
             chinese: crate::core::lang::is_chinese(),

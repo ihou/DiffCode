@@ -552,10 +552,10 @@ fn details_pane(app: &mut App, vs: &mut ViewState, ui: &mut Ui, rect: Rect) {
             only_conflicts: false,
             files_apart: app.settings.files_apart && d.is_mixed,
         };
-        let key = ListingKey { parts: vec![part], flat: true, filter: FileFilter::default(), folded: HashSet::new(), chinese: crate::core::lang::is_chinese() };
+        let key = ListingKey { parts: vec![part], flat: true, grouping: app.settings.grouping, filter: FileFilter::default(), folded: HashSet::new(), chinese: crate::core::lang::is_chinese() };
         let make = |key: &ListingKey| {
             let part = &key.parts[0];
-            Listing::new(change_tree::rows_from("", &d.files, true, &part.collapsed, &key.filter, false, part.files_apart), Vec::new())
+            Listing::new(change_tree::rows_from("", &d.files, app.settings.grouping, &part.collapsed, &key.filter, false, part.files_apart), Vec::new())
         };
         (d.files.len(), vs.listing(list_id.with("rows"), key, make))
     });

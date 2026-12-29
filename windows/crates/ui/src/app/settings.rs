@@ -484,6 +484,8 @@ pub struct Settings {
     pub fold_context: usize,
     pub ignore_whitespace: bool,
     pub flat_list: bool,
+    /// How a list of changed files is laid out: folders (the default), one row each, or the repository's modules.
+    pub grouping: crate::app::change_tree::Grouping,
     /// The tests and the images of a list of files under headers of their own (`FilesApart`). Saved as "testsApart": it was
     /// for the tests alone at first.
     pub files_apart: bool,
@@ -766,6 +768,7 @@ impl Default for Settings {
             fold_context: 3,
             ignore_whitespace: false,
             flat_list: false,
+            grouping: crate::app::change_tree::Grouping::Directory,
             files_apart: false,
             filters_by_pattern: false,
             seen_tips: Vec::new(),
@@ -1006,6 +1009,15 @@ impl Settings {
         }
         s.ignore_whitespace = b("ignoreWhitespace").unwrap_or(false);
         s.flat_list = b("flatList").unwrap_or(false);
+        // "flatList" came first, then the three-way choice: an old setting still means flat.
+        let grouping_key = map.get("grouping").map(|v| v.to_string());
+        s.grouping = match grouping_key.as_deref() {
+            Some("flat") => crate::app::change_tree::Grouping::Flat,
+            Some("module") => crate::app::change_tree::Grouping::Module,
+            Some(_) => crate::app::change_tree::Grouping::Directory,
+            None if s.flat_list => crate::app::change_tree::Grouping::Flat,
+            None => crate::app::change_tree::Grouping::Directory,
+        };
         s.files_apart = b("testsApart").unwrap_or(false);
         s.filters_by_pattern = b("filtersByPattern").unwrap_or(false);
         for key in SizeKey::ALL {

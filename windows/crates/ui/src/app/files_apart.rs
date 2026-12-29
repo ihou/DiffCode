@@ -275,7 +275,7 @@ mod tests {
 
     fn rows(p: &Project) -> Vec<String> {
         let apart = p.apart_in(FileList::Changes);
-        describe(&change_tree::rows_from("", &p.shown(), false, &apart.collapsed, &p.file_filter(), true, apart.is_on))
+        describe(&change_tree::rows_from("", &p.shown(), change_tree::of_flat(false), &apart.collapsed, &p.file_filter(), true, apart.is_on))
     }
 
     fn paths(files: &[FileChange]) -> Vec<&str> {
@@ -350,7 +350,7 @@ mod tests {
             staged("bTests.swift", Stage::Unstaged, ChangeKind::Modified),
             staged("cTests.swift", Stage::Unstaged, ChangeKind::Untracked),
         ];
-        let shown = |folded: &HashSet<String>| describe(&change_tree::rows_from("", &list, true, folded, &"".into(), true, true));
+        let shown = |folded: &HashSet<String>| describe(&change_tree::rows_from("", &list, change_tree::of_flat(true), folded, &"".into(), true, true));
         let folded = [
             "v staged 3",
             "  a.swift (staged)",
@@ -386,7 +386,7 @@ mod tests {
             "  v changes.images 1",
             "    a.png",
         ];
-        assert_eq!(describe(&change_tree::rows_from("", &images, true, &HashSet::new(), &"".into(), true, true)), wanted);
+        assert_eq!(describe(&change_tree::rows_from("", &images, change_tree::of_flat(true), &HashSet::new(), &"".into(), true, true)), wanted);
         let under = |row: &str| change_tree::files_for(&HashSet::from([row.to_string()]), &images, true).len();
         assert_eq!((under("g:staged"), under("g:staged.images")), (3, 1));
     }
@@ -398,7 +398,7 @@ mod tests {
         let check = |list: &[FileChange], splits: &[bool]| {
             for filter in ["", "order"] {
                 for &split in splits {
-                    let rows = change_tree::rows_from("", list, false, &HashSet::new(), &filter.into(), split, true);
+                    let rows = change_tree::rows_from("", list, change_tree::of_flat(false), &HashSet::new(), &filter.into(), split, true);
                     let places = FilesByPlace::new(list, &filter.into(), split, "", true);
                     let shown: Vec<FileChange> = change_tree::passing(list, &filter.into(), "").into_iter().cloned().collect();
                     assert_eq!(rows.iter().filter(|r| r.file().is_some()).count(), shown.len());
@@ -437,7 +437,7 @@ mod tests {
         p.commit_files = all[..2].to_vec().into();
         let apart = p.apart_in(FileList::Commit);
         assert!(apart.is_on);
-        assert_eq!(describe(&change_tree::rows_from("", &p.commit_files, true, &apart.collapsed, &"".into(), false, true)), ["src/Order.swift", "> tests 1"]);
+        assert_eq!(describe(&change_tree::rows_from("", &p.commit_files, change_tree::of_flat(true), &apart.collapsed, &"".into(), false, true)), ["src/Order.swift", "> tests 1"]);
         assert!(p.shows_mixed_files());
         assert_eq!(paths(&p.in_order(FileList::Commit, true)), ["src/Order.swift"]);
         // A folder of the program's files has none of the tests, though a test is in a folder of the same name.

@@ -118,12 +118,24 @@ fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
         r
     };
     if all && tab.is_some() {
-        let flat = app.settings.flat_list;
+        // The three ways the list can be laid out, one after another; the tooltip names what comes next.
+        let (icon, tip) = match app.settings.grouping {
+            crate::app::change_tree::Grouping::Directory => (Icon::TextBulletListTree, l("Grouped by folders — click for a flat list", "按目录分组 — 点一下切成平铺")),
+            crate::app::change_tree::Grouping::Flat => (Icon::List, l("A flat list — click to group by modules", "平铺列表 — 点一下按模块分组")),
+            crate::app::change_tree::Grouping::Module => (Icon::Cube, l("Grouped by modules — click to group by folders", "按模块分组 — 点一下按目录分组")),
+        };
         let r = next(&mut right);
-        let icon = if flat { Icon::List } else { Icon::TextBulletListTree };
-        if icon_button(ui, Id::new("tab-flat"), r, icon, &l("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), true, false).clicked {
-            app.settings.flat_list = !app.settings.flat_list;
-            app.settings.save();
+        if icon_button(ui, Id::new("tab-grouping"), r, icon, &tip, true, false).clicked {
+            app.cycle_grouping();
+        }
+        // The groups, all closed or all open, beside the way they are grouped.
+        let r = next(&mut right);
+        if icon_button(ui, Id::new("tab-fold"), r, Icon::ArrowCollapseAll, &l("Close every group", "收起所有分组"), true, false).clicked {
+            app.fold_all_groups();
+        }
+        let r = next(&mut right);
+        if icon_button(ui, Id::new("tab-unfold"), r, Icon::ArrowExpandAll, &l("Open every group", "展开所有分组"), true, false).clicked {
+            app.unfold_all_groups();
         }
         if tests {
             files_apart_button(app, ui, Id::new("tab-tests"), next(&mut right));
@@ -809,7 +821,8 @@ fn listing_key(app: &App, id: ProjectId, version: u64, list: FileList, from: &st
     };
     ListingKey {
         parts: vec![part],
-        flat: app.settings.flat_list,
+        flat: app.settings.grouping.is_flat(),
+        grouping: app.settings.grouping,
         filter: p.filter(|_| list != FileList::Commit).map(|p| p.file_filter()).unwrap_or_default(),
         folded: HashSet::new(),
         chinese: crate::core::lang::is_chinese(),
@@ -818,7 +831,7 @@ fn listing_key(app: &App, id: ProjectId, version: u64, list: FileList, from: &st
 
 fn file_listing(changes: &[FileChange], key: &ListingKey, split: bool) -> Listing {
     let part = &key.parts[0];
-    let rows = change_tree::rows_from(&part.from, changes, key.flat, &part.collapsed, &key.filter, split, part.files_apart);
+    let rows = change_tree::rows_from(&part.from, changes, key.grouping, &part.collapsed, &key.filter, split, part.files_apart);
     Listing::new(rows, vec![FilesByPlace::new(changes, &key.filter, split, &part.from, part.files_apart)])
 }
 

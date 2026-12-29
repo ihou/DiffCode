@@ -158,7 +158,7 @@ impl App {
             return;
         }
         let listed = |folded: &HashSet<String>| -> Vec<String> {
-            let rows = change_tree::rows_from(p.listed_from(), &p.shown(), self.settings.flat_list, folded, &p.file_filter(), true, apart.is_on);
+            let rows = change_tree::rows_from(p.listed_from(), &p.shown(), self.settings.grouping, folded, &p.file_filter(), true, apart.is_on);
             let files = rows.iter().filter_map(ChangeRow::file).filter(|c| c.stage == stage && (!apart.hides(c) || gone.contains(&ChangeRow::change_id(c))));
             files.map(ChangeRow::change_id).collect()
         };

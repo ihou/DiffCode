@@ -490,7 +490,7 @@ mod tests {
     /// The rows of the changes, folders and files, each with the name it shows.
     fn rows(app: &App, id: ProjectId) -> Vec<String> {
         let p = app.project(id).unwrap();
-        super::super::change_tree::rows_from(p.listed_from(), p.listed(), false, &Default::default(), &p.file_filter(), true, false)
+        super::super::change_tree::rows_from(p.listed_from(), p.listed(), super::super::change_tree::Grouping::Directory, &Default::default(), &p.file_filter(), true, false)
             .iter()
             .map(|r| match &r.kind {
                 RowKind::Directory { name, count } => format!("{}{name}/ {count}", "  ".repeat(r.depth)),
