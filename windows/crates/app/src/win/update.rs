@@ -28,8 +28,11 @@ pub fn download() -> HttpDownload {
     })
 }
 
-/// How this copy installs an update: with the installer, run quietly for the installation it belongs to. None when
-/// the installer did not put it where it is (unpacked from the zip): Download then saves the installer instead.
+/// How this copy installs an update: with the installer, run quietly for the installation it belongs to.
+///
+/// A copy unpacked from the zip belongs to no installation, and used to have no way to update itself at all — Download
+/// only fetched the installer and the person had to go and run it. The setup installed where that copy stands does the
+/// same job now, quietly and in place, and the copy is an installation from then on.
 pub fn installer() -> Option<UpdateInstall> {
     let dir = std::env::current_exe().ok()?.parent()?.to_string_lossy().into_owned();
     let everyone = if installed_at(HKEY_CURRENT_USER, &dir) {
@@ -37,7 +40,12 @@ pub fn installer() -> Option<UpdateInstall> {
     } else if installed_at(HKEY_LOCAL_MACHINE, &dir) {
         true
     } else {
-        return None;
+        // Unpacked from the zip: the folder it runs from is where the setup puts it, so the update is in place and
+        // the next ones come by themselves.
+        let here = dir.clone();
+        return Some(Arc::new(move |setup: &Path| {
+            Ok(Some((setup.to_path_buf(), portable_arguments(&here, &setup.with_file_name("setup.log")))))
+        }));
     };
     Some(Arc::new(move |setup: &Path| Ok(Some((setup.to_path_buf(), setup_arguments(everyone, &setup.with_file_name("setup.log")))))))
 }
@@ -48,6 +56,14 @@ pub fn installer() -> Option<UpdateInstall> {
 fn setup_arguments(everyone: bool, log: &Path) -> Vec<String> {
     let mode = if everyone { "/ALLUSERS" } else { "/CURRENTUSER" };
     ["/SILENT", "/SP-", "/NORESTART", mode, "/RELAUNCH=1"].map(String::from).into_iter().chain([format!("/LOG={}", log.display())]).collect()
+}
+
+/// The same options for a copy that was never installed: everything the wizard would ask is already known, and the
+/// folder to install into is the one this copy is in.
+fn portable_arguments(dir: &str, log: &Path) -> Vec<String> {
+    ["/SILENT", "/SP-", "/NORESTART", "/CURRENTUSER", "/RELAUNCH=1"].map(String::from).into_iter()
+        .chain([format!("/DIR={dir}"), format!("/LOG={}", log.display())])
+        .collect()
 }
 
 /// Whether the installer's record under `root` says DiffCode is installed in `dir`.
