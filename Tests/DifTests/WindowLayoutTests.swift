@@ -285,12 +285,116 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertNil(WindowLayout.horizontalDrag(.graphWidth, by: 100, shown: WindowLayoutTests.horizontalAll,
                                                  in: narrowBounds, from: narrowSnapshot))
         XCTAssertEqual(horizontalWidths(horizontalSolve(narrowSnapshot, in: narrowBounds)), [146, 205, 172, 207, 146])
-        // At exactly 1200 pt every column is at its least, so no line can move either.
+        // At exactly 1200 pt every column is at its least, so a drag stays at the snapshot.
         let criticalBounds = CGRect(x: 0, y: 0, width: 1200, height: 720)
         let critical = horizontalSolve(sizes, in: criticalBounds)
         let criticalSnapshot = WindowLayout.horizontalSnapshot(critical, base: sizes)
-        XCTAssertNil(WindowLayout.horizontalDrag(.graphWidth, by: 100, shown: WindowLayoutTests.horizontalAll,
-                                                 in: criticalBounds, from: criticalSnapshot))
+        let criticalDrag = horizontalDrag(.graphWidth, by: 100, from: criticalSnapshot, in: criticalBounds)
+        XCTAssertEqual(criticalDrag, criticalSnapshot)
+        XCTAssertTrue(WindowLayout.horizontalChanges(from: criticalSnapshot, to: criticalDrag).isEmpty)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(criticalDrag, in: criticalBounds)), horizontalWidths(critical))
+    }
+
+    /// Crossing back past the start into a side with no room left returns to the exact start snapshot instead of
+    /// returning nil (which would leave the previous frame's preview standing) - in either direction.
+    func testHorizontalDragCrossingIntoNoSlackReturnsToTheStart() {
+        let bounds = CGRect(x: 0, y: 0, width: 3440, height: 1440)
+        var leftMin = WindowLayout.Sizes()
+        leftMin[.horizontalSidebarWidth] = 200
+        let leftInitial = horizontalSolve(leftMin, in: bounds)
+        let leftSnapshot = WindowLayout.horizontalSnapshot(leftInitial, base: leftMin)
+        let movedRight = horizontalDrag(.horizontalSidebarWidth, by: 40, from: leftSnapshot, in: bounds)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(movedRight, in: bounds)).first, 240)
+        // Straight from +40 to -5, without a 0 event in between: the sidebar is already at its least.
+        let crossedLeft = horizontalDrag(.horizontalSidebarWidth, by: -5, from: leftSnapshot, in: bounds)
+        XCTAssertEqual(crossedLeft, leftSnapshot)
+        XCTAssertTrue(WindowLayout.horizontalChanges(from: leftSnapshot, to: crossedLeft).isEmpty)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(crossedLeft, in: bounds)), horizontalWidths(leftInitial))
+
+        // The other way: the viewer and terminal are already at their leasts on the right of list/viewer.
+        let wide = CGRect(x: 0, y: 0, width: 2000, height: 720)
+        var rightMin = WindowLayout.Sizes()
+        rightMin[.horizontalSidebarWidth] = 300
+        rightMin[.graphWidth] = 700
+        rightMin[.horizontalListWidth] = 516
+        rightMin[.horizontalTerminalWidth] = 200
+        let rightInitial = horizontalSolve(rightMin, in: wide)
+        XCTAssertEqual(horizontalWidths(rightInitial), [300, 700, 516, 280, 200])
+        let rightSnapshot = WindowLayout.horizontalSnapshot(rightInitial, base: rightMin)
+        let movedLeft = horizontalDrag(.horizontalListWidth, by: -40, from: rightSnapshot, in: wide)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(movedLeft, in: wide)), [300, 700, 476, 320, 200])
+        // Straight from -40 to +5: the viewer and terminal have no room to give.
+        let crossedRight = horizontalDrag(.horizontalListWidth, by: 5, from: rightSnapshot, in: wide)
+        XCTAssertEqual(crossedRight, rightSnapshot)
+        XCTAssertTrue(WindowLayout.horizontalChanges(from: rightSnapshot, to: crossedRight).isEmpty)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(crossedRight, in: wide)), horizontalWidths(rightInitial))
+    }
+
+    /// At a squeezed window only the columns the drag changed are saved. Keeping the preview holds the dragged
+    /// geometry without a jump, while untouched columns recover their saved widths when the window grows again.
+    func testHorizontalDragAtASqueezedWindowSavesOnlyMovedColumnsAndKeepsItsDisplay() {
+        let saved = WindowLayout.Sizes()
+        let squeezedBounds = CGRect(x: 0, y: 0, width: 1420, height: 720)
+        let squeezed = horizontalSolve(saved, in: squeezedBounds)
+        XCTAssertEqual(horizontalWidths(squeezed), [211, 391, 255, 282, 277])
+        let snapshot = WindowLayout.horizontalSnapshot(squeezed, base: saved)
+        let dragged = horizontalDrag(.graphWidth, by: 10, from: snapshot, in: squeezedBounds)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(dragged, in: squeezedBounds)), [211, 401, 245, 282, 277])
+
+        let changed = WindowLayout.horizontalChanges(from: snapshot, to: dragged)
+        XCTAssertEqual(changed, [.graphWidth, .horizontalListWidth])
+        var committed = saved
+        for key in changed { committed[key] = dragged[key] }
+        XCTAssertEqual(committed[.graphWidth], 401)
+        XCTAssertEqual(committed[.horizontalListWidth], 245)
+        XCTAssertEqual(committed[.horizontalSidebarWidth], 240, "the squeezed sidebar width is not written")
+        XCTAssertEqual(committed[.horizontalTerminalWidth], 460, "the squeezed terminal width is not written")
+
+        // Widened to 3440 after the preview is dropped, the untouched columns recover and the moved ones stay.
+        XCTAssertEqual(horizontalWidths(horizontalSolve(committed, in: WindowLayoutTests.horizontalBounds)),
+                       [240, 401, 245, 2090, 460])
+        // Returning to this drag's start leaves every preference untouched and the display where it began.
+        let returned = horizontalDrag(.graphWidth, by: 0, from: snapshot, in: squeezedBounds)
+        XCTAssertTrue(WindowLayout.horizontalChanges(from: snapshot, to: returned).isEmpty)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(returned, in: squeezedBounds)), [211, 391, 255, 282, 277])
+    }
+
+    /// A hidden column keeps its saved width, and a flexible column (the terminal without the viewer) is left out of
+    /// the saved changes too; the preview keeps the squeezed display stable at the current window.
+    func testHorizontalDragIgnoresHiddenAndSubstituteFlexColumns() {
+        let saved = WindowLayout.Sizes()
+        let bounds = CGRect(x: 0, y: 0, width: 1420, height: 720)
+
+        // Viewer hidden: terminal is the flexible rightmost column.
+        let noViewer = WindowLayoutTests.horizontalAll.subtracting([.viewer])
+        let squeezedNoViewer = horizontalSolve(saved, shown: noViewer, in: bounds)
+        XCTAssertEqual(horizontalWidths(squeezedNoViewer), [240, 656, 300, 221])
+        let noViewerSnapshot = WindowLayout.horizontalSnapshot(squeezedNoViewer, base: saved)
+        XCTAssertEqual(noViewerSnapshot[.horizontalTerminalWidth], saved[.horizontalTerminalWidth],
+                       "the flexible column is left to the solver")
+        let draggedNoViewer = horizontalDrag(.horizontalListWidth, by: 10, from: noViewerSnapshot, shown: noViewer, in: bounds)
+        XCTAssertEqual(WindowLayout.horizontalChanges(from: noViewerSnapshot, to: draggedNoViewer), [.horizontalListWidth])
+        XCTAssertEqual(draggedNoViewer[.horizontalTerminalWidth], saved[.horizontalTerminalWidth])
+        XCTAssertEqual(horizontalWidths(horizontalSolve(draggedNoViewer, shown: noViewer, in: bounds)), [240, 656, 310, 211])
+
+        // Sidebar hidden: its saved width stays out of the snapshot's squeezed widths.
+        let noSidebar = WindowLayoutTests.horizontalAll.subtracting([.sidebar])
+        let squeezedNoSidebar = horizontalSolve(saved, shown: noSidebar, in: bounds)
+        XCTAssertEqual(horizontalWidths(squeezedNoSidebar), [506, 274, 281, 356])
+        let noSidebarSnapshot = WindowLayout.horizontalSnapshot(squeezedNoSidebar, base: saved)
+        XCTAssertEqual(noSidebarSnapshot[.horizontalSidebarWidth], saved[.horizontalSidebarWidth])
+        let draggedNoSidebar = horizontalDrag(.graphWidth, by: 10, from: noSidebarSnapshot, shown: noSidebar, in: bounds)
+        XCTAssertEqual(WindowLayout.horizontalChanges(from: noSidebarSnapshot, to: draggedNoSidebar),
+                       [.graphWidth, .horizontalListWidth])
+        XCTAssertEqual(draggedNoSidebar[.horizontalSidebarWidth], saved[.horizontalSidebarWidth])
+        XCTAssertEqual(horizontalWidths(horizontalSolve(draggedNoSidebar, shown: noSidebar, in: bounds)), [516, 264, 281, 356])
+
+        var committed = saved
+        for key in WindowLayout.horizontalChanges(from: noSidebarSnapshot, to: draggedNoSidebar) { committed[key] = draggedNoSidebar[key] }
+        XCTAssertEqual(committed[.horizontalSidebarWidth], 240)
+        XCTAssertEqual(committed[.horizontalTerminalWidth], 460)
+        XCTAssertEqual(horizontalWidths(horizontalSolve(committed, shown: noSidebar, in: WindowLayoutTests.horizontalBounds)),
+                       [516, 264, 2197, 460])
     }
 
     /// A single column left showing takes the whole workspace, with no line to drag.
@@ -304,6 +408,38 @@ final class WindowLayoutTests: XCTestCase {
             XCTAssertEqual(solved.switchesHost, region)
             XCTAssertNil(WindowLayout.horizontalDrag(.graphWidth, by: 40, shown: [region], in: bounds, from: WindowLayout.Sizes()))
         }
+    }
+
+    /// A preview belongs to the plan, parts and workspace it was dragged in; any change stops it applying so an old
+    /// drag can never override a layout made since.
+    func testHorizontalPreviewStopsApplyingWhenTheLayoutContextChanges() {
+        let all = WindowLayoutTests.horizontalAll
+        let bounds = CGRect(x: 0, y: 0, width: 1420, height: 720)
+        let preview = DragPreview(preset: .horizontal, shown: all, size: bounds.size, header: 39, sizes: .init())
+        XCTAssertTrue(preview.matches(preset: .horizontal, shown: all, bounds: bounds, header: 39))
+        XCTAssertFalse(preview.matches(preset: .standard, shown: all, bounds: bounds, header: 39))
+        XCTAssertFalse(preview.matches(preset: .horizontal, shown: all.subtracting([.viewer]), bounds: bounds, header: 39))
+        XCTAssertFalse(preview.matches(preset: .horizontal, shown: all,
+                                       bounds: CGRect(x: 0, y: 0, width: 3440, height: 1440), header: 39))
+        XCTAssertFalse(preview.matches(preset: .horizontal, shown: all, bounds: bounds, header: 40))
+    }
+
+    /// At 880 pt with all five columns, and with the viewer hidden, the layout button's host is the rightmost column
+    /// and has room in the header; the columns still cover the whole workspace without collapsing.
+    func testHorizontalLayoutButtonHostStaysOnScreenAt880() {
+        let bounds = CGRect(x: 0, y: 0, width: 880, height: 520)
+        let all = horizontalSolve(WindowLayout.Sizes(), in: bounds)
+        XCTAssertEqual(horizontalWidths(all), [146, 205, 172, 207, 146])
+        XCTAssertEqual(all.switchesHost, .viewer)
+        XCTAssertEqual(all.topRight, .terminal)
+        XCTAssertEqual(all.rect(.viewer)?.width, 207)
+
+        let withoutViewer = horizontalSolve(WindowLayout.Sizes(), shown: WindowLayoutTests.horizontalAll.subtracting([.viewer]),
+                                            in: bounds)
+        XCTAssertEqual(horizontalWidths(withoutViewer), [191, 268, 225, 193])
+        XCTAssertEqual(withoutViewer.switchesHost, .terminal)
+        XCTAssertEqual(withoutViewer.topRight, .terminal)
+        XCTAssertEqual(withoutViewer.rect(.terminal)?.width, 193)
     }
 
     /// A custom Git tree width takes part in the row and the columns around it take the remainder.

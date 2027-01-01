@@ -1,15 +1,33 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The widths a horizontal drag is showing, and the layout they were chosen in. Changing the plan, the parts shown
+/// or the workspace drops them, so an old preview cannot override a layout made since (#233).
+struct DragPreview: Equatable {
+    var preset: WindowLayout.Preset
+    var shown: Set<WindowLayout.Region>
+    var size: CGSize
+    var header: Double
+    var sizes: WindowLayout.Sizes
+
+    func matches(preset: WindowLayout.Preset, shown: Set<WindowLayout.Region>, bounds: CGRect, header: Double) -> Bool {
+        self.preset == preset && self.shown == shown && size == bounds.size && self.header == header
+    }
+}
+
 struct RootView: View {
     @Environment(AppStore.self) private var store
 
     /// Where the viewer was when it last showed. Hidden (#43), it stays that big out of sight, so its canvas keeps its
     /// lines laid out and its place in the file, and comes back as it went.
     @State private var viewerFrame = CGRect(x: 0, y: 0, width: 800, height: 600)
-    /// The widths a horizontal drag is showing before letting go (#233): the columns move together from the widths
-    /// they had when the drag began, while the preferences wait for mouse-up.
-    @State private var dragPreview: WindowLayout.Sizes?
+    /// The widths a horizontal drag is showing (#233): the columns move together from the widths they had when the
+    /// drag began, while the preferences wait for mouse-up. At a squeezed window the result is kept after mouse-up
+    /// until the plan, the parts shown or the workspace changes, so the columns do not jump back to a different
+    /// squeeze of untouched preferences.
+    @State private var dragPreview: DragPreview?
+    /// Bumped whenever the layout changes so a divider that outlives the change drops its half-finished drag.
+    @State private var previewReset = 0
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -18,10 +36,14 @@ struct RootView: View {
                 // Or their pictures (#148): a column at the left edge, beside every part.
                 let tabs = store.tabsHeight, rail = store.railWidth
                 let bounds = CGRect(x: 0, y: 0, width: max(0, proxy.size.width - rail), height: max(0, proxy.size.height - tabs))
+                let header = Double(store.titlebarHeight + 1)
+                let preview = dragPreview.flatMap {
+                    $0.matches(preset: store.settings.layout, shown: store.shownRegions, bounds: bounds, header: header) ? $0.sizes : nil
+                }
                 let layout = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: bounds,
-                                                sizes: dragPreview ?? store.settings.layoutSizes, header: store.titlebarHeight + 1)
+                                                sizes: preview ?? store.settings.layoutSizes, header: header)
                 ZStack(alignment: .topLeading) {
-                    parts(layout, bounds: bounds)
+                    parts(layout, bounds: bounds, header: header)
                         .onChange(of: layout.rect(.viewer)) { _, rect in
                             if let rect { viewerFrame = rect }
                         }
@@ -35,6 +57,10 @@ struct RootView: View {
                         ProjectRailColumn().frame(width: rail)
                     }
                 }
+                .onChange(of: store.settings.layout) { _, _ in cancelPreview() }
+                .onChange(of: store.shownRegions) { _, _ in cancelPreview() }
+                .onChange(of: bounds.size) { _, _ in cancelPreview() }
+                .onChange(of: store.titlebarHeight) { _, _ in cancelPreview() }
             }
             .pointsOutFeatures()
 
@@ -45,7 +71,7 @@ struct RootView: View {
 
     /// Every part where the floor plan puts it (#43), all in one layer: a part that moves or comes and goes changes
     /// its frame and nothing else, so the viewer's canvas and the terminals are never built again for it.
-    private func parts(_ layout: WindowLayout.Solution, bounds: CGRect) -> some View {
+    private func parts(_ layout: WindowLayout.Solution, bounds: CGRect, header: Double) -> some View {
         ZStack(alignment: .topLeading) {
             if let rect = layout.rect(.sidebar) {
                 SidebarView().placed(in: rect)
@@ -104,12 +130,18 @@ struct RootView: View {
             if !store.terminals.isMaximized {
                 ForEach(layout.dividers, id: \.key) { divider in
                     LayoutDivider(divider: divider, layout: layout, preset: store.settings.layout,
-                                  shown: store.shownRegions, bounds: bounds, preview: $dragPreview)
+                                  shown: store.shownRegions, bounds: bounds, header: header, previewReset: previewReset,
+                                  preview: $dragPreview)
                 }
             }
         }
         .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
         .clipped()
+    }
+
+    private func cancelPreview() {
+        dragPreview = nil
+        previewReset += 1
     }
 }
 
@@ -189,15 +221,13 @@ private struct LayoutDivider: View {
     let preset: WindowLayout.Preset
     let shown: Set<WindowLayout.Region>
     let bounds: CGRect
-    @Binding var preview: WindowLayout.Sizes?
+    let header: Double
+    let previewReset: Int
+    @Binding var preview: DragPreview?
     @Environment(AppStore.self) private var store
     @State private var start: Double?
     @State private var horizontalStart: WindowLayout.Sizes?
     @State private var horizontalResult: WindowLayout.Sizes?
-
-    private static let horizontalKeys: [WindowLayout.SizeKey] = [
-        .horizontalSidebarWidth, .graphWidth, .horizontalListWidth, .horizontalTerminalWidth
-    ]
 
     var body: some View {
         let settings = store.settings
@@ -219,20 +249,31 @@ private struct LayoutDivider: View {
         }
         .frame(width: upright ? 1 : divider.line.width, height: upright ? divider.line.height : 1)
         .offset(x: divider.line.minX, y: divider.line.minY)
+        .onChange(of: previewReset) { _, _ in
+            start = nil
+            horizontalStart = nil
+            horizontalResult = nil
+        }
     }
 
     /// In the horizontal plan (#233) the drag moves the two columns next to the line first and passes the rest on in
-    /// turn, always from the widths showing when it began. The preview follows the pointer; the result is written once
-    /// on mouse-up. Pulling back to the start leaves the preferences as they were.
+    /// turn, always from the widths showing when it began. The preview follows the pointer; only the columns the drag
+    /// changed are written on mouse-up, so a temporary squeeze of the others never becomes a preference. The preview
+    /// stays after mouse-up so a squeezed window keeps exactly the widths it shows; RootView drops it when the plan,
+    /// visibility or workspace changes. Pulling back to the start (or into a side with no room) restores the start
+    /// without writing anything.
     private func dragHorizontal(_ translation: CGFloat?, settings: Settings) {
         guard let translation else {
-            if let snapshot = horizontalStart, let result = horizontalResult, result != snapshot {
-                for key in Self.horizontalKeys { settings[size: key] = result[key] }
-                settings.save()
+            if let snapshot = horizontalStart, let result = horizontalResult {
+                let changed = WindowLayout.horizontalChanges(from: snapshot, to: result)
+                if !changed.isEmpty {
+                    for key in changed { settings[size: key] = result[key] }
+                    settings.save()
+                }
+                preview = DragPreview(preset: preset, shown: shown, size: bounds.size, header: header, sizes: result)
             }
             horizontalStart = nil
             horizontalResult = nil
-            preview = nil
             return
         }
         let moved = Double(translation).rounded()
@@ -243,7 +284,7 @@ private struct LayoutDivider: View {
         }
         if horizontalStart == nil { horizontalStart = snapshot }
         horizontalResult = result
-        preview = result
+        preview = DragPreview(preset: preset, shown: shown, size: bounds.size, header: header, sizes: result)
     }
 }
 

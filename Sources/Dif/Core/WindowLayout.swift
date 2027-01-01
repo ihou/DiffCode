@@ -384,11 +384,23 @@ enum WindowLayout {
         return snapshot
     }
 
+    /// The keys a horizontal drag may change, from the sidebar across to the terminals.
+    static let horizontalKeys: [SizeKey] = [
+        .horizontalSidebarWidth, .graphWidth, .horizontalListWidth, .horizontalTerminalWidth
+    ]
+
+    /// The horizontal keys whose widths differ between the start of a drag and its result. Keeping only these leaves
+    /// columns that held a temporary squeeze (or are hidden, or are the flexible column) out of the preferences.
+    static func horizontalChanges(from start: Sizes, to result: Sizes) -> [SizeKey] {
+        horizontalKeys.filter { start[$0] != result[$0] }
+    }
+
     /// Drags the line that carries `key` in the horizontal plan by `moved` pt from the widths in `start`, which were
     /// taken when the drag began. The delta is measured from that start every time, so pulling back returns every
     /// column exactly. The column next to the dragged line grows, and the columns on the other side give up room from
-    /// the nearest outward, each down to its least; if they all reach it the line stops. Returns nil when the plan is
-    /// narrow, the line is not in it, or nothing can move.
+    /// the nearest outward, each down to its least; if they all reach it the line stops at the start. Returns nil only
+    /// when the plan is narrow or the line is not in it, so crossing back into a side with no room left restores the
+    /// start instead of leaving the previous frame standing.
     static func horizontalDrag(_ key: SizeKey, by moved: Double, shown: Set<Region>, in bounds: CGRect,
                                from start: Sizes) -> Sizes? {
         let bars = horizontalLayout(shown: shown, width: Double(bounds.width), sizes: start, header: viewerHeader)
@@ -407,7 +419,7 @@ enum WindowLayout {
             var capacity = 0.0
             for j in (boundary + 1)..<count { capacity += max(0, widths[j] - minima[j]) }
             let step = min(delta, capacity)
-            guard step > 0 else { return nil }
+            guard step > 0 else { return start }
             widths[boundary] += step
             var left = step
             for j in (boundary + 1)..<count {
@@ -420,7 +432,7 @@ enum WindowLayout {
             var capacity = 0.0
             for j in 0...boundary { capacity += max(0, widths[j] - minima[j]) }
             let step = min(-delta, capacity)
-            guard step > 0 else { return nil }
+            guard step > 0 else { return start }
             widths[boundary + 1] += step
             var left = step
             for j in stride(from: boundary, through: 0, by: -1) {
