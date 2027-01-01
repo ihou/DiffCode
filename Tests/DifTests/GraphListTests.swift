@@ -144,8 +144,8 @@ final class GraphListTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
             found = rows(in: window.contentView).filter { $0.row != nil }
         }
-        // Each branch's line joins the first one's right away: two run past its commit, one past the others.
-        XCTAssertEqual(found.compactMap { $0.row?.width }.sorted(), [1, 1, 2, 2])
+        // Each branch keeps a lane of its own down to Start: all three lines come into its dot.
+        XCTAssertEqual(found.compactMap { $0.row?.width }.sorted(), [1, 2, 3, 3])
         for lanes in found {
             let row = try XCTUnwrap(lanes.row), chip = try XCTUnwrap(lanes.chips.first, row.commit.subject)
             XCTAssertEqual(chip.frame.minX, 8 + GraphLanes.width(lanes: row.width) + 8, accuracy: 0.5, row.commit.subject)
