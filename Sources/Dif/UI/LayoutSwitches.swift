@@ -109,7 +109,10 @@ private struct RegionSwitch: View {
         case (.terminal, true): store.tip(L("Hide Terminal", "隐藏终端"), "view.terminal")
         case (.terminal, false): store.tip(L("Show Terminal", "显示终端"), "view.terminal")
         case (.graph, true): L("Unpin the Git graph: it drops down from a branch again", "取消固定 Git 树：重新从分支处弹出")
-        case (.graph, false): L("Pin the Git graph above Changes and the diff", "把 Git 树固定在「变更」和 diff 上方")
+        case (.graph, false):
+            store.settings.layout == .horizontal
+                ? L("Pin the Git graph left of Changes", "把 Git 树固定在「变更」左侧")
+                : L("Pin the Git graph above Changes and the diff", "把 Git 树固定在「变更」和 diff 上方")
         }
         return what + alone
     }
@@ -258,11 +261,17 @@ struct LayoutPicker: View {
             }
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(Self.cardWidth), spacing: 10), count: 3), spacing: 10) {
                 ForEach(WindowLayout.Preset.allCases, id: \.self) { plan in
-                    PlanCard(preset: plan, drawn: store.drawnRegions, isSelected: preset == plan) {
+                    PlanCard(preset: plan, drawn: store.drawnRegions, graphPinned: store.graphVisible, isSelected: preset == plan) {
                         store.setLayout(plan)
                         done()
                     }
                 }
+            }
+            if !store.graphVisible {
+                Text(L("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在变更左侧"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             // Under the projects, or a tab beside Changes and Log (#167).
             HStack(spacing: 8) {
@@ -305,14 +314,17 @@ struct FileTreePlacePicker: View {
 struct PlanCard: View {
     let preset: WindowLayout.Preset
     var drawn = WindowLayout.Region.usual
+    /// Whether the Git graph is pinned: the horizontal card always draws its column, faint while it is not (`#233`).
+    var graphPinned = true
     var isSelected: Bool
     var action: () -> Void
     @State private var hovering = false
 
     var body: some View {
+        let cardDrawn = preset == .horizontal ? drawn.union([.graph]) : drawn
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
-                FloorPlanPicture(preset: preset, drawn: drawn)
+                FloorPlanPicture(preset: preset, drawn: cardDrawn, faintGraph: preset == .horizontal && !graphPinned)
                     .frame(height: UI.s(76))
                 Text(preset.title)
                     .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
@@ -332,7 +344,12 @@ struct PlanCard: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(preset.title)
+        .help(help)
+    }
+
+    private var help: String {
+        guard preset == .horizontal, !graphPinned else { return preset.title }
+        return preset.title + " · " + L("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在变更左侧")
     }
 }
 
@@ -342,10 +359,18 @@ struct PlanCard: View {
 struct FloorPlanPicture: View {
     let preset: WindowLayout.Preset
     var drawn = WindowLayout.Region.usual
+    /// Draws the Git graph column as a light dashed placeholder (#233), for an unpinned graph in the horizontal plan.
+    var faintGraph = false
 
     var body: some View {
         Canvas { context, size in
             for (region, rect) in FloorPlan.rects(preset, drawn: drawn, in: size, gap: 2) {
+                let path = Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: 2.5)
+                if region == .graph && faintGraph {
+                    context.fill(path, with: .color(.difText.opacity(0.10)))
+                    context.stroke(path, with: .color(.difText.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                    continue
+                }
                 let strength: Double = switch region {
                 case .viewer: 0.18
                 case .sidebar: 0.32
@@ -353,7 +378,7 @@ struct FloorPlanPicture: View {
                 case .graph: 0.61
                 case .terminal: 0.74
                 }
-                context.fill(Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: 2.5), with: .color(.difText.opacity(strength)))
+                context.fill(path, with: .color(.difText.opacity(strength)))
             }
             context.stroke(Path(roundedRect: CGRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5), cornerRadius: 5),
                            with: .color(.difText.opacity(0.55)), lineWidth: 1)
@@ -376,7 +401,7 @@ extension WindowLayout.Preset {
     }
 }
 
-/// The six floor plans in a row, small, for Settings: the one in use outlined.
+/// The seven floor plans in a row, small, for Settings: the one in use outlined.
 struct LayoutChoices: View {
     @Environment(AppStore.self) private var store
 
@@ -384,10 +409,11 @@ struct LayoutChoices: View {
         HStack(spacing: 4) {
             ForEach(WindowLayout.Preset.allCases, id: \.self) { preset in
                 let selected = store.settings.layout == preset
+                let drawn = preset == .horizontal ? WindowLayout.Region.usual.union([.graph]) : WindowLayout.Region.usual
                 Button {
                     store.setLayout(preset)
                 } label: {
-                    FloorPlanPicture(preset: preset)
+                    FloorPlanPicture(preset: preset, drawn: drawn, faintGraph: preset == .horizontal && !store.graphVisible)
                         .frame(width: UI.s(30), height: UI.s(20))
                         .padding(3)
                         .overlay(

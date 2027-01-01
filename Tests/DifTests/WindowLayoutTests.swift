@@ -319,5 +319,11 @@ final class WindowLayoutTests: XCTestCase {
         // The old plans keep their own fixed upper limits.
         XCTAssertEqual(WindowLayout.SizeKey.sidebarWidth.range.upper, 480)
         XCTAssertEqual(WindowLayout.SizeKey.listWidth.range.upper, 620)
+        // Last in the cards, with its terminals stacked as a column and the list not spread across the top.
+        XCTAssertEqual(WindowLayout.Preset.allCases.last, .horizontal)
+        XCTAssertEqual(WindowLayout.Preset.allCases.count, 7)
+        XCTAssertTrue(WindowLayout.Preset.horizontal.terminalColumn)
+        XCTAssertFalse(WindowLayout.Preset.horizontal.listAcross)
+        XCTAssertTrue(WindowLayout.Preset.terminalRight.terminalColumn)
     }
 }
