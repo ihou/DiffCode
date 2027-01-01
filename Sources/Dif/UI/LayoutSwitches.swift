@@ -371,6 +371,7 @@ extension WindowLayout.Preset {
         case .listRight: L("Changes Right", "变更在右")
         case .listTop: L("Changes on Top", "变更在上")
         case .compact: L("Compact", "紧凑")
+        case .horizontal: L("Single Row", "横排")
         }
     }
 }

@@ -7,6 +7,9 @@ struct RootView: View {
     /// Where the viewer was when it last showed. Hidden (#43), it stays that big out of sight, so its canvas keeps its
     /// lines laid out and its place in the file, and comes back as it went.
     @State private var viewerFrame = CGRect(x: 0, y: 0, width: 800, height: 600)
+    /// The widths a horizontal drag is showing before letting go (#233): the columns move together from the widths
+    /// they had when the drag began, while the preferences wait for mouse-up.
+    @State private var dragPreview: WindowLayout.Sizes?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -16,7 +19,7 @@ struct RootView: View {
                 let tabs = store.tabsHeight, rail = store.railWidth
                 let bounds = CGRect(x: 0, y: 0, width: max(0, proxy.size.width - rail), height: max(0, proxy.size.height - tabs))
                 let layout = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: bounds,
-                                                sizes: store.settings.layoutSizes, header: store.titlebarHeight + 1)
+                                                sizes: dragPreview ?? store.settings.layoutSizes, header: store.titlebarHeight + 1)
                 ZStack(alignment: .topLeading) {
                     parts(layout, bounds: bounds)
                         .onChange(of: layout.rect(.viewer)) { _, rect in
@@ -100,7 +103,8 @@ struct RootView: View {
             }
             if !store.terminals.isMaximized {
                 ForEach(layout.dividers, id: \.key) { divider in
-                    LayoutDivider(divider: divider)
+                    LayoutDivider(divider: divider, layout: layout, preset: store.settings.layout,
+                                  shown: store.shownRegions, bounds: bounds, preview: $dragPreview)
                 }
             }
         }
@@ -181,13 +185,28 @@ struct WindowOverlays: View {
 /// The line between two parts of the window, which resizes the part on its far side from the viewer (#43).
 private struct LayoutDivider: View {
     let divider: WindowLayout.Divider
+    let layout: WindowLayout.Solution
+    let preset: WindowLayout.Preset
+    let shown: Set<WindowLayout.Region>
+    let bounds: CGRect
+    @Binding var preview: WindowLayout.Sizes?
     @Environment(AppStore.self) private var store
     @State private var start: Double?
+    @State private var horizontalStart: WindowLayout.Sizes?
+    @State private var horizontalResult: WindowLayout.Sizes?
+
+    private static let horizontalKeys: [WindowLayout.SizeKey] = [
+        .horizontalSidebarWidth, .graphWidth, .horizontalListWidth, .horizontalTerminalWidth
+    ]
 
     var body: some View {
         let settings = store.settings
         let upright = divider.axis == .row
         DividerGrip(axis: upright ? .columns : .rows, color: upright ? .difBorder : .difHairline) { translation in
+            if preset == .horizontal {
+                dragHorizontal(translation, settings: settings)
+                return
+            }
             guard let translation else {
                 if start != nil { settings.save() }
                 start = nil
@@ -200,6 +219,31 @@ private struct LayoutDivider: View {
         }
         .frame(width: upright ? 1 : divider.line.width, height: upright ? divider.line.height : 1)
         .offset(x: divider.line.minX, y: divider.line.minY)
+    }
+
+    /// In the horizontal plan (#233) the drag moves the two columns next to the line first and passes the rest on in
+    /// turn, always from the widths showing when it began. The preview follows the pointer; the result is written once
+    /// on mouse-up. Pulling back to the start leaves the preferences as they were.
+    private func dragHorizontal(_ translation: CGFloat?, settings: Settings) {
+        guard let translation else {
+            if let snapshot = horizontalStart, let result = horizontalResult, result != snapshot {
+                for key in Self.horizontalKeys { settings[size: key] = result[key] }
+                settings.save()
+            }
+            horizontalStart = nil
+            horizontalResult = nil
+            preview = nil
+            return
+        }
+        let moved = Double(translation).rounded()
+        if horizontalStart == nil, moved == 0 { return }
+        let snapshot = horizontalStart ?? WindowLayout.horizontalSnapshot(layout, base: settings.layoutSizes)
+        guard let result = WindowLayout.horizontalDrag(divider.key, by: moved, shown: shown, in: bounds, from: snapshot) else {
+            return
+        }
+        if horizontalStart == nil { horizontalStart = snapshot }
+        horizontalResult = result
+        preview = result
     }
 }
 

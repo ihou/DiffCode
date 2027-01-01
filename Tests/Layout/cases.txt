@@ -435,3 +435,95 @@ graph 301,0 999x860
 | sidebarHeight 0,320 300x1 + 320 140...739
 | columnWidth 300,0 1x860 + 300 236...620
 host graph
+
+=== horizontal, everything shown at 3440x1440
+horizontal 3440x1440 sidebar graph list viewer terminal
+--->
+sidebar 0,0 240x1440
+graph 241,0 656x1440
+list 898,0 300x1440
+viewer 1199,0 1780x1440
+terminal 2980,0 460x1440
+| horizontalSidebarWidth 240,0 1x1440 + 240 200...2440
+| graphWidth 897,0 1x1440 + 656 280...2480
+| horizontalListWidth 1198,0 1x1440 + 300 236...2060
+| horizontalTerminalWidth 2979,0 1x1440 - 460 200...2440
+host viewer
+
+=== horizontal, the Git graph unpinned
+horizontal 3440x1440 sidebar list viewer terminal
+--->
+sidebar 0,0 240x1440
+list 241,0 300x1440
+viewer 542,0 2437x1440
+terminal 2980,0 460x1440
+| horizontalSidebarWidth 240,0 1x1440 + 240 200...2721
+| horizontalListWidth 541,0 1x1440 + 300 236...2717
+| horizontalTerminalWidth 2979,0 1x1440 - 460 200...2721
+host viewer
+
+=== horizontal, the terminals hidden
+horizontal 3440x1440 sidebar graph list viewer
+--->
+sidebar 0,0 240x1440
+graph 241,0 656x1440
+list 898,0 300x1440
+viewer 1199,0 2241x1440
+| horizontalSidebarWidth 240,0 1x1440 + 240 200...2641
+| graphWidth 897,0 1x1440 + 656 280...2681
+| horizontalListWidth 1198,0 1x1440 + 300 236...2261
+host viewer
+
+=== horizontal, the viewer hidden: the terminals take the rest
+horizontal 3440x1440 sidebar graph list terminal
+--->
+sidebar 0,0 240x1440
+graph 241,0 656x1440
+list 898,0 300x1440
+terminal 1199,0 2241x1440
+| horizontalSidebarWidth 240,0 1x1440 + 240 200...2721
+| graphWidth 897,0 1x1440 + 656 280...2761
+| horizontalListWidth 1198,0 1x1440 + 300 236...2341
+host terminal
+
+=== horizontal, a Git graph width of its own
+horizontal 3440x1440 sidebar graph list viewer terminal graphWidth=900
+--->
+sidebar 0,0 240x1440
+graph 241,0 900x1440
+list 1142,0 300x1440
+viewer 1443,0 1536x1440
+terminal 2980,0 460x1440
+| horizontalSidebarWidth 240,0 1x1440 + 240 200...2440
+| graphWidth 1141,0 1x1440 + 900 280...2480
+| horizontalListWidth 1442,0 1x1440 + 300 236...1816
+| horizontalTerminalWidth 2979,0 1x1440 - 460 200...2440
+host viewer
+
+=== horizontal, the critical width where every column is at its least
+horizontal 1200x720 sidebar graph list viewer terminal
+--->
+sidebar 0,0 200x720
+graph 201,0 280x720
+list 482,0 236x720
+viewer 719,0 280x720
+terminal 1000,0 200x720
+| horizontalSidebarWidth 200,0 1x720 + 200 200...200
+| graphWidth 481,0 1x720 + 280 280...280
+| horizontalListWidth 718,0 1x720 + 236 236...236
+| horizontalTerminalWidth 999,0 1x720 - 200 200...200
+host viewer
+
+=== horizontal, a narrow window: temporary widths share the room
+horizontal 880x520 sidebar graph list viewer terminal
+--->
+sidebar 0,0 146x520
+graph 147,0 205x520
+list 353,0 172x520
+viewer 526,0 207x520
+terminal 734,0 146x520
+| horizontalSidebarWidth 146,0 1x520 + 146 146...146
+| graphWidth 352,0 1x520 + 205 205...205
+| horizontalListWidth 525,0 1x520 + 172 172...172
+| horizontalTerminalWidth 733,0 1x520 - 146 146...146
+host viewer

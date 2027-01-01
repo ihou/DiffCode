@@ -196,6 +196,13 @@ final class Settings {
     var columnWidth: Double
     /// How tall the Git graph is while it is docked over the list and the viewer (#165), unfolded.
     var graphHeight: Double
+    /// The columns of the horizontal plan (#233), kept apart from the other plans' lengths so dragging there never
+    /// changes them. Nil until dragged in: the plan then takes the sidebar, list and terminal widths as they are.
+    var horizontalSidebarWidth: Double?
+    /// The Git graph as a column, left of Changes, in the horizontal plan (#233).
+    var graphWidth: Double?
+    var horizontalListWidth: Double?
+    var horizontalTerminalWidth: Double?
     /// The docked graph is folded to its toolbar.
     var graphFolded: Bool
     /// The Log lists the commits below a docked graph too (#179), rather than only what is picked in the graph.
@@ -393,6 +400,10 @@ final class Settings {
         sidebarHeight = defaults.object(forKey: "sidebarHeight") as? Double ?? WindowLayout.SizeKey.sidebarHeight.defaultValue
         columnWidth = defaults.object(forKey: "columnWidth") as? Double ?? WindowLayout.SizeKey.columnWidth.defaultValue
         graphHeight = defaults.object(forKey: "graphHeight") as? Double ?? WindowLayout.SizeKey.graphHeight.defaultValue
+        horizontalSidebarWidth = defaults.object(forKey: "horizontalSidebarWidth") as? Double
+        graphWidth = defaults.object(forKey: "graphWidth") as? Double
+        horizontalListWidth = defaults.object(forKey: "horizontalListWidth") as? Double
+        horizontalTerminalWidth = defaults.object(forKey: "horizontalTerminalWidth") as? Double
         graphFolded = defaults.bool(forKey: "graphFolded")
         logListWithGraph = defaults.bool(forKey: "logListWithGraph")
         // Before the floor plans, the one choice was where the terminals ran (#38): full width is a plan of its own.
@@ -503,6 +514,10 @@ final class Settings {
         defaults.set(sidebarHeight, forKey: "sidebarHeight")
         defaults.set(columnWidth, forKey: "columnWidth")
         defaults.set(graphHeight, forKey: "graphHeight")
+        defaults.set(horizontalSidebarWidth, forKey: "horizontalSidebarWidth")
+        defaults.set(graphWidth, forKey: "graphWidth")
+        defaults.set(horizontalListWidth, forKey: "horizontalListWidth")
+        defaults.set(horizontalTerminalWidth, forKey: "horizontalTerminalWidth")
         defaults.set(graphFolded, forKey: "graphFolded")
         defaults.set(logListWithGraph, forKey: "logListWithGraph")
         defaults.set(layout.rawValue, forKey: "layout")
@@ -597,6 +612,10 @@ final class Settings {
             case .sidebarHeight: sidebarHeight
             case .columnWidth: columnWidth
             case .graphHeight: graphHeight
+            case .horizontalSidebarWidth: horizontalSidebarWidth ?? sidebarWidth
+            case .graphWidth: graphWidth ?? WindowLayout.SizeKey.graphWidth.defaultValue
+            case .horizontalListWidth: horizontalListWidth ?? listWidth
+            case .horizontalTerminalWidth: horizontalTerminalWidth ?? terminalWidth
             }
         }
         set {
@@ -609,6 +628,10 @@ final class Settings {
             case .sidebarHeight: sidebarHeight = newValue
             case .columnWidth: columnWidth = newValue
             case .graphHeight: graphHeight = newValue
+            case .horizontalSidebarWidth: horizontalSidebarWidth = newValue
+            case .graphWidth: graphWidth = newValue
+            case .horizontalListWidth: horizontalListWidth = newValue
+            case .horizontalTerminalWidth: horizontalTerminalWidth = newValue
             }
         }
     }
