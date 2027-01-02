@@ -53,6 +53,97 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(again.terminalWidth, 640)
         XCTAssertEqual(again.layoutSizes[.terminalWidth], 640)
     }
+
+    /// The horizontal plan's columns start from the sidebar, list and terminal preferences and then remember their
+    /// own, without touching the other plans' lengths or their ranges (#233).
+    @MainActor
+    func testHorizontalWidthsAreIndependentAndStartFromTheOtherPlan() {
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.layoutSizes[.horizontalSidebarWidth], 240, "the sidebar's usual width")
+        XCTAssertEqual(settings.layoutSizes[.graphWidth], 656, "the Git tree's usual column")
+        XCTAssertEqual(settings.layoutSizes[.horizontalListWidth], 300)
+        XCTAssertEqual(settings.layoutSizes[.horizontalTerminalWidth], 460)
+
+        settings.sidebarWidth = 400
+        settings.listWidth = 500
+        settings.terminalWidth = 380
+        settings.terminalHeight = 333
+        settings.graphHeight = 222
+        settings.save()
+        let beforeHorizontal = Settings(defaults: defaults)
+        XCTAssertEqual(beforeHorizontal.layoutSizes[.horizontalSidebarWidth], 400)
+        XCTAssertEqual(beforeHorizontal.layoutSizes[.horizontalListWidth], 500)
+        XCTAssertEqual(beforeHorizontal.layoutSizes[.horizontalTerminalWidth], 380)
+        XCTAssertNil(defaults.object(forKey: "horizontalSidebarWidth"), "not dragged yet: no horizontal key is written")
+
+        // Switching layout, solving at another size and showing or hiding parts must not write widths.
+        beforeHorizontal.layout = .horizontal
+        beforeHorizontal.sidebarVisible = false
+        beforeHorizontal.terminalVisible = true
+        let bounds = CGRect(x: 0, y: 0, width: 1420, height: 720)
+        _ = WindowLayout.solve(.horizontal, shown: [.sidebar, .list, .viewer, .terminal], in: bounds,
+                               sizes: beforeHorizontal.layoutSizes)
+        beforeHorizontal.save()
+        XCTAssertNil(defaults.object(forKey: "horizontalSidebarWidth"))
+        XCTAssertNil(defaults.object(forKey: "graphWidth"))
+        XCTAssertEqual(Settings(defaults: defaults).sidebarWidth, 400)
+
+        // A manual drag writes the horizontal keys only: wider than the old plans' fixed limits, kept apart.
+        beforeHorizontal[size: .horizontalSidebarWidth] = 520
+        beforeHorizontal[size: .graphWidth] = 900
+        beforeHorizontal[size: .horizontalListWidth] = 640
+        beforeHorizontal[size: .horizontalTerminalWidth] = 700
+        beforeHorizontal.save()
+        let after = Settings(defaults: defaults)
+        XCTAssertEqual(after.layout, .horizontal)
+        XCTAssertEqual(after.layoutSizes[.horizontalSidebarWidth], 520)
+        XCTAssertEqual(after.layoutSizes[.graphWidth], 900)
+        XCTAssertEqual(after.layoutSizes[.horizontalListWidth], 640)
+        XCTAssertEqual(after.layoutSizes[.horizontalTerminalWidth], 700)
+        XCTAssertEqual(after.sidebarWidth, 400, "the other plans keep their own widths")
+        XCTAssertEqual(after.listWidth, 500)
+        XCTAssertEqual(after.terminalWidth, 380)
+        XCTAssertEqual(after.terminalHeight, 333, "heights are untouched")
+        XCTAssertEqual(after.graphHeight, 222)
+        XCTAssertEqual(WindowLayout.SizeKey.sidebarWidth.range.upper, 480)
+        XCTAssertEqual(WindowLayout.SizeKey.listWidth.range.upper, 620)
+        XCTAssertEqual(WindowLayout.SizeKey.horizontalSidebarWidth.range.upper, .infinity)
+
+        // Going back to an old plan lays it out at its own widths, and back to horizontal at its own.
+        after.layout = .terminalRight
+        let standard = WindowLayout.solve(.terminalRight, shown: [.sidebar, .list, .viewer, .terminal],
+                                          in: CGRect(x: 0, y: 0, width: 3440, height: 1440), sizes: after.layoutSizes)
+        XCTAssertEqual(standard.rect(.sidebar)?.width, 400)
+        XCTAssertEqual(standard.rect(.list)?.width, 500)
+        XCTAssertEqual(standard.rect(.terminal)?.width, 380)
+        let horizontal = WindowLayout.solve(.horizontal, shown: [.sidebar, .graph, .list, .viewer, .terminal],
+                                            in: CGRect(x: 0, y: 0, width: 3440, height: 1440), sizes: after.layoutSizes)
+        XCTAssertEqual(horizontal.rect(.sidebar)?.width, 520)
+        XCTAssertEqual(horizontal.rect(.graph)?.width, 900)
+        XCTAssertEqual(horizontal.rect(.list)?.width, 640)
+        XCTAssertEqual(horizontal.rect(.terminal)?.width, 700)
+    }
+
+    /// Old settings load unchanged: an unknown layout falls back, the experimental `customLayout` is left alone and
+    /// missing horizontal keys take their defaults without a migration.
+    @MainActor
+    func testOldSettingsLoadAndUnknownValuesFallBack() {
+        defaults.set("custom-layout-unknown", forKey: "layout")
+        defaults.set(["panels": "anything"], forKey: "customLayout")
+        defaults.set(321.0, forKey: "sidebarWidth")
+        defaults.set(444.0, forKey: "terminalWidth")
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.layout, .standard)
+        XCTAssertNil(settings.horizontalSidebarWidth)
+        XCTAssertEqual(settings.layoutSizes[.horizontalSidebarWidth], 321)
+        XCTAssertEqual(settings.layoutSizes[.horizontalTerminalWidth], 444)
+        settings.layout = .horizontal
+        settings.save()
+        XCTAssertEqual(Settings(defaults: defaults).layout, .horizontal)
+        XCTAssertNotNil(defaults.object(forKey: "customLayout"), "the experimental key is neither read nor removed")
+        XCTAssertEqual(defaults.object(forKey: "sidebarWidth") as? Double, 321)
+        XCTAssertEqual(defaults.object(forKey: "terminalWidth") as? Double, 444)
+    }
 }
 
 /// Holding the scroll past the end of a diff to move to the next file is a setting, off until it is turned on.

@@ -1137,8 +1137,11 @@ final class TerminalManager {
             // Remembered, so the terminals come back when DiffCode starts again (#40).
             if let settings = store?.settings, settings.terminalVisible != isVisible {
                 settings.terminalVisible = isVisible
-                settings.save()
+                // While an edit round or a layout switch is being applied, the draft must not be written as a
+                // preference; Done, Cancel or the switch's own save writes the fields that belong to the saved layout.
+                if store?.applyingLayout != true { settings.save() }
             }
+            store?.layoutVisibilityChanged()
         }
     }
     /// The panel fills the window, over everything else; back, it is where and as big as it was.

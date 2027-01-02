@@ -196,12 +196,25 @@ final class Settings {
     var columnWidth: Double
     /// How tall the Git graph is while it is docked over the list and the viewer (#165), unfolded.
     var graphHeight: Double
+    /// The columns of the horizontal plan (#233), kept apart from the other plans' lengths so dragging there never
+    /// changes them. Nil until dragged in: the plan then takes the sidebar, list and terminal widths as they are.
+    var horizontalSidebarWidth: Double?
+    /// The Git graph as a column, left of Changes, in the horizontal plan (#233).
+    var graphWidth: Double?
+    var horizontalListWidth: Double?
+    var horizontalTerminalWidth: Double?
     /// The docked graph is folded to its toolbar.
     var graphFolded: Bool
+    /// The built-in plans' own folded state, kept while a custom layout supplies the window's.
+    var presetGraphFolded: Bool
     /// The Log lists the commits below a docked graph too (#179), rather than only what is picked in the graph.
     var logListWithGraph: Bool
     /// Which of the floor plans lays out the window (#43).
     var layout: WindowLayout.Preset
+    /// The user's saved custom layouts, which one is in use, the quick-adjust modifier and the last built-in picked.
+    var layoutLibrary: WindowLayout.LayoutLibrary
+    /// The parts the built-in plans hide, kept apart from a custom layout's own visibility so switching back restores it.
+    var presetHiddenRegions: Set<WindowLayout.Region>
     /// What each window shows of the sidebar, the list and the viewer, as the last one left them: a new window
     /// starts the same, and each then keeps its own.
     var sidebarVisible: Bool
@@ -393,17 +406,44 @@ final class Settings {
         sidebarHeight = defaults.object(forKey: "sidebarHeight") as? Double ?? WindowLayout.SizeKey.sidebarHeight.defaultValue
         columnWidth = defaults.object(forKey: "columnWidth") as? Double ?? WindowLayout.SizeKey.columnWidth.defaultValue
         graphHeight = defaults.object(forKey: "graphHeight") as? Double ?? WindowLayout.SizeKey.graphHeight.defaultValue
-        graphFolded = defaults.bool(forKey: "graphFolded")
+        horizontalSidebarWidth = defaults.object(forKey: "horizontalSidebarWidth") as? Double
+        graphWidth = defaults.object(forKey: "graphWidth") as? Double
+        horizontalListWidth = defaults.object(forKey: "horizontalListWidth") as? Double
+        horizontalTerminalWidth = defaults.object(forKey: "horizontalTerminalWidth") as? Double
+        let savedFolded = defaults.bool(forKey: "graphFolded")
+        let savedPresetFolded = (defaults.object(forKey: "presetGraphFolded") as? Bool) ?? savedFolded
         logListWithGraph = defaults.bool(forKey: "logListWithGraph")
         // Before the floor plans, the one choice was where the terminals ran (#38): full width is a plan of its own.
         layout = defaults.string(forKey: "layout").flatMap(WindowLayout.Preset.init(rawValue:))
             ?? (defaults.string(forKey: "terminalPlacement") == "fullWidth" ? .terminalBottom : .standard)
-        sidebarVisible = defaults.object(forKey: "sidebarVisible") as? Bool ?? true
-        listVisible = defaults.object(forKey: "listVisible") as? Bool ?? true
-        viewerVisible = defaults.object(forKey: "viewerVisible") as? Bool ?? true
-        graphVisible = defaults.bool(forKey: "graphVisible")
+        let savedSidebarVisible = defaults.object(forKey: "sidebarVisible") as? Bool ?? true
+        let savedListVisible = defaults.object(forKey: "listVisible") as? Bool ?? true
+        let savedViewerVisible = defaults.object(forKey: "viewerVisible") as? Bool ?? true
+        let savedGraphVisible = defaults.bool(forKey: "graphVisible")
         treeInList = defaults.bool(forKey: "treeInList")
-        terminalVisible = defaults.bool(forKey: "terminalVisible")
+        let savedTerminalVisible = defaults.bool(forKey: "terminalVisible")
+        let savedLibrary = (defaults.data(forKey: "layoutLibrary"))
+            .flatMap { try? JSONDecoder().decode(WindowLayout.LayoutLibrary.self, from: $0) }
+            ?? WindowLayout.LayoutLibrary()
+        var baseHidden = Set<WindowLayout.Region>()
+        if !savedSidebarVisible { baseHidden.insert(.sidebar) }
+        if !savedListVisible { baseHidden.insert(.list) }
+        if !savedViewerVisible { baseHidden.insert(.viewer) }
+        if !savedGraphVisible { baseHidden.insert(.graph) }
+        if !savedTerminalVisible { baseHidden.insert(.terminal) }
+        let savedPresetHidden = (defaults.data(forKey: "presetHiddenRegions"))
+            .flatMap { try? JSONDecoder().decode(Set<WindowLayout.Region>.self, from: $0) } ?? baseHidden
+        // A custom layout that was in use when DiffCode last quit comes back with its own panels and folded graph.
+        let active = savedLibrary.activeLayout
+        sidebarVisible = active.map { !$0.hidden.contains(.sidebar) } ?? savedSidebarVisible
+        listVisible = active.map { !$0.hidden.contains(.list) } ?? savedListVisible
+        viewerVisible = active.map { !$0.hidden.contains(.viewer) } ?? savedViewerVisible
+        graphVisible = active.map { !$0.hidden.contains(.graph) } ?? savedGraphVisible
+        graphFolded = active?.graphFolded ?? savedFolded
+        presetGraphFolded = savedPresetFolded
+        terminalVisible = active.map { !$0.hidden.contains(.terminal) } ?? savedTerminalVisible
+        layoutLibrary = savedLibrary
+        presetHiddenRegions = savedPresetHidden
         commitBoxWidth = defaults.object(forKey: "commitBoxWidth") as? Double ?? 380
         logDetailsWidth = defaults.object(forKey: "logDetailsWidth") as? Double ?? 460
         commitBoxHeight = min(Self.commitBoxRange.upperBound,
@@ -503,9 +543,24 @@ final class Settings {
         defaults.set(sidebarHeight, forKey: "sidebarHeight")
         defaults.set(columnWidth, forKey: "columnWidth")
         defaults.set(graphHeight, forKey: "graphHeight")
+        defaults.set(horizontalSidebarWidth, forKey: "horizontalSidebarWidth")
+        defaults.set(graphWidth, forKey: "graphWidth")
+        defaults.set(horizontalListWidth, forKey: "horizontalListWidth")
+        defaults.set(horizontalTerminalWidth, forKey: "horizontalTerminalWidth")
         defaults.set(graphFolded, forKey: "graphFolded")
+        defaults.set(presetGraphFolded, forKey: "presetGraphFolded")
         defaults.set(logListWithGraph, forKey: "logListWithGraph")
         defaults.set(layout.rawValue, forKey: "layout")
+        if let data = try? JSONEncoder().encode(layoutLibrary) {
+            defaults.set(data, forKey: "layoutLibrary")
+        } else {
+            defaults.removeObject(forKey: "layoutLibrary")
+        }
+        if let data = try? JSONEncoder().encode(presetHiddenRegions) {
+            defaults.set(data, forKey: "presetHiddenRegions")
+        } else {
+            defaults.removeObject(forKey: "presetHiddenRegions")
+        }
         defaults.set(shortcuts, forKey: "shortcuts")
         // The keys before the floor plans, see init.
         defaults.removeObject(forKey: "terminalPlacement")
@@ -577,6 +632,14 @@ final class Settings {
         // choice made since in System Settings.
     }
 
+    /// The lengths a preset's tree is captured at for a custom layout: the graph keeps its unfolded height even
+    /// when it is folded on screen, so the new card can unfold it again.
+    var layoutPlanSizes: WindowLayout.Sizes {
+        var sizes = layoutSizes
+        if graphFolded { sizes[.graphHeight] = graphHeight }
+        return sizes
+    }
+
     /// The lengths the layout lays the window out at (#43), under the same keys as here.
     var layoutSizes: WindowLayout.Sizes {
         var sizes = WindowLayout.Sizes()
@@ -597,6 +660,10 @@ final class Settings {
             case .sidebarHeight: sidebarHeight
             case .columnWidth: columnWidth
             case .graphHeight: graphHeight
+            case .horizontalSidebarWidth: horizontalSidebarWidth ?? sidebarWidth
+            case .graphWidth: graphWidth ?? WindowLayout.SizeKey.graphWidth.defaultValue
+            case .horizontalListWidth: horizontalListWidth ?? listWidth
+            case .horizontalTerminalWidth: horizontalTerminalWidth ?? terminalWidth
             }
         }
         set {
@@ -609,6 +676,10 @@ final class Settings {
             case .sidebarHeight: sidebarHeight = newValue
             case .columnWidth: columnWidth = newValue
             case .graphHeight: graphHeight = newValue
+            case .horizontalSidebarWidth: horizontalSidebarWidth = newValue
+            case .graphWidth: graphWidth = newValue
+            case .horizontalListWidth: horizontalListWidth = newValue
+            case .horizontalTerminalWidth: horizontalTerminalWidth = newValue
             }
         }
     }

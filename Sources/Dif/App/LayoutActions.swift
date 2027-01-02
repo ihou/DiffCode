@@ -41,8 +41,7 @@ extension AppStore {
     /// The plan with what shows, at a size where everything fits: what lies in which corner does not depend on how big
     /// the window is.
     var layoutShape: WindowLayout.Solution {
-        WindowLayout.solve(settings.layout, shown: shownRegions, in: CGRect(x: 0, y: 0, width: 4000, height: 3000),
-                           sizes: settings.layoutSizes)
+        layoutSolution(in: CGRect(x: 0, y: 0, width: 4000, height: 3000), header: WindowLayout.viewerHeader)
     }
 
     /// The part's header is the leftmost thing in the title bar, so it leaves room for the traffic lights. The sidebar
@@ -133,25 +132,26 @@ extension AppStore {
 
     private func apply(_ regions: Set<Region>) {
         let hadFocus = keyboardRegion
-        withAnimation(.snappy(duration: 0.2)) {
+        applyingLayout = true
+        withAnimation(layoutLayoutAnimation()) {
             sidebarVisible = regions.contains(.sidebar)
             listVisible = regions.contains(.list)
             viewerVisible = regions.contains(.viewer)
             graphVisible = regions.contains(.graph)
             terminals.isVisible = regions.contains(.terminal)
         }
+        applyingLayout = false
         // Brought back without taking the keyboard, with a shell if the project has none yet.
         if regions.contains(.terminal), let project = currentProject, !terminals.hasSessions(project) {
             terminals.open(in: project, takeFocus: false)
         }
         if let hadFocus, !regions.contains(hadFocus) { focusAfterHiding() }
+        layoutVisibilityChanged()
     }
 
     /// Lays the window out by another floor plan. Every window follows: the plan is one setting.
     func setLayout(_ preset: WindowLayout.Preset) {
-        guard settings.layout != preset else { return }
-        withAnimation(.snappy(duration: 0.25)) { settings.layout = preset }
-        settings.save()
+        selectPresetLayout(preset)
     }
 
     // MARK: The Git graph as a part of the window (#165)
@@ -161,7 +161,15 @@ extension AppStore {
 
     /// The docked graph shows its toolbar alone. It folds only over something the room goes to.
     var graphFolded: Bool { settings.graphFolded && canFoldGraph }
-    var canFoldGraph: Bool { layoutShape.dividers.contains { $0.key == .graphHeight } }
+    var canFoldGraph: Bool {
+        if let editor = layoutFlow.editor {
+            return editor.draft.plan.graphFixedLength != nil && !editor.draft.hidden.contains(.graph)
+        }
+        if let custom = activeCustomLayout {
+            return custom.plan.graphFixedLength != nil && !custom.hidden.contains(.graph)
+        }
+        return layoutShape.dividers.contains { $0.key == .graphHeight }
+    }
 
     /// The graph is docked with its commits on screen.
     var graphIsOpen: Bool { graphDocked && !graphFolded }
@@ -179,6 +187,19 @@ extension AppStore {
             return
         }
         settings.graphFolded = false
+        if let custom = activeCustomLayout, !isEditingLayout {
+            var library = settings.layoutLibrary
+            var updated = custom
+            updated.graphFolded = false
+            library.update(updated)
+            settings.layoutLibrary = library
+            settings.save()
+        } else if var session = layoutFlow.editor {
+            session.setGraphFolded(false)
+            layoutFlow.editor = session
+        } else {
+            settings.presetGraphFolded = false
+        }
         // From the dropdown, with what it shows and the keyboard.
         let fromDropdown = popup == .gitGraph
         withAnimation(.snappy(duration: 0.2)) { graphVisible = true }
@@ -205,8 +226,24 @@ extension AppStore {
     func setGraphFolded(_ folded: Bool) {
         guard settings.graphFolded != folded else { return }
         let hadFocus = keyboardRegion == .graph
-        withAnimation(.snappy(duration: 0.2)) { settings.graphFolded = folded }
-        settings.save()
+        let anchor = captureReadingAnchor()
+        armReadingAnchor(anchor)
+        withAnimation(.snappy(duration: 0.2)) {
+            settings.graphFolded = folded
+            if let custom = activeCustomLayout, !isEditingLayout {
+                var library = settings.layoutLibrary
+                var updated = custom
+                updated.graphFolded = folded
+                library.update(updated)
+                settings.layoutLibrary = library
+            } else if var session = layoutFlow.editor {
+                session.setGraphFolded(folded)
+                layoutFlow.editor = session
+            } else {
+                settings.presetGraphFolded = folded
+            }
+        }
+        if !isEditingLayout { settings.save() }
         syncDockedGraph()
         if folded, hadFocus { leaveGraph() }
     }
@@ -219,6 +256,7 @@ extension AppStore {
         if !folds || start >= least { settings.graphHeight = (folds ? start : height).rounded() }
         if folds != settings.graphFolded {
             settings.graphFolded = folds
+            settings.presetGraphFolded = folds
             syncDockedGraph()
         }
     }

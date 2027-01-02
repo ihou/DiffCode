@@ -76,6 +76,19 @@ private final class MenuObserver: @unchecked Sendable {
     var token: NSObjectProtocol?
 }
 
+private enum StoreLayoutDebug {
+    /// The workspace's bounds in layout points, set once the window has laid out; a fallback for hooks that run first.
+    @MainActor
+    static func bounds(_ store: AppStore) -> CGRect {
+        if store.layoutBounds.width > 1, store.layoutBounds.height > 1 { return store.layoutBounds }
+        let content = store.window?.contentView?.bounds ?? .zero
+        let bounds = CGRect(x: 0, y: 0, width: max(0, content.width - store.railWidth),
+                            height: max(0, content.height - store.tabsHeight))
+        store.setLayoutBounds(bounds)
+        return bounds
+    }
+}
+
 @MainActor
 enum DebugHooks {
     /// The window later actions act on, once `inwindow:` picked one of a folder's; nil is the main window.
@@ -94,17 +107,21 @@ enum DebugHooks {
             window.center()
         }
 
-        var delay = Double(env["DIF_DELAY"] ?? "") ?? 1.2
-        for action in actions {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { perform(action, store: target ?? store) }
-            delay += 0.6
-        }
-        if bench {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { benchmark(store: store) }
-            delay += 4
-        }
-        if let snapshot {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.6) {
+        let delay = Double(env["DIF_DELAY"] ?? "") ?? 1.2
+        // Space actions from the previous one, not from launch. Long, coalesced deadlines can otherwise
+        // send a modifier release before the preceding mouse-down has even reached the window.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(0, delay)))
+            for action in actions {
+                perform(action, store: target ?? store)
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            if bench {
+                benchmark(store: store)
+                try? await Task.sleep(for: .seconds(4))
+            }
+            if let snapshot {
+                try? await Task.sleep(for: .milliseconds(600))
                 write(window: target?.window ?? window, to: snapshot)
                 target?.terminals.terminateAll()
                 store.terminals.terminateAll() // so the "still running" confirmation does not hold up an unattended run
@@ -114,9 +131,7 @@ enum DebugHooks {
                 // Changes that could not be saved would ask too; a test run's copies are thrown away anyway.
                 (NSApp.delegate as? AppDelegate)?.quitConfirmed = true
                 NSApp.terminate(nil)
-            }
-        } else if bench {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            } else if bench {
                 store.terminals.terminateAll()
                 NSApp.terminate(nil)
             }
@@ -1382,6 +1397,30 @@ enum DebugHooks {
                     NSApp.postEvent(event, atStart: false)
                 }
             }
+        case "layoutwindrag":
+            // layoutwindrag:x1,y1,x2,y2[,hold] goes through the window, including the system title bar.
+            let v = argument.split(separator: ",").compactMap { Double($0) }
+            guard (4...5).contains(v.count), let window = store.window as? LayoutWindow,
+                  let height = window.contentView?.bounds.height else { break }
+            let modifier: NSEvent.ModifierFlags = store.settings.layoutLibrary.modifier == .option ? .option : .shift
+            let flags: NSEvent.ModifierFlags = store.layoutFlow.modifierHeld ? modifier : []
+            let start = NSPoint(x: v[0], y: height - v[1])
+            let accepted = window.canStartHeaderDrag(at: start, flags: flags)
+            FileHandle.standardError.write(Data("layoutwindrag: captured=\(accepted)\n".utf8))
+            guard accepted else { break } // Never move the test window on a miss.
+            let hold = v.count == 5 ? min(3, max(0, v[4])) : 0
+            for step in 0...7 {
+                let t = min(1, Double(step) / 6)
+                let point = NSPoint(x: v[0] + (v[2] - v[0]) * t, y: height - v[1] - (v[3] - v[1]) * t)
+                let type: NSEvent.EventType = step == 0 ? .leftMouseDown : step == 7 ? .leftMouseUp : .leftMouseDragged
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 * Double(step) + (step == 7 ? hold : 0)) { [weak window] in
+                    let frameFlags: NSEvent.ModifierFlags = store.layoutFlow.modifierHeld ? modifier : []
+                    guard let window, let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: frameFlags,
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: step == 7 ? 0 : 1) else { return }
+                    window.sendEvent(event)
+                }
+            }
         case "windrag":
             // "windrag:x1,y1,x2,y2" in points from the top-left of the window's content: for dividers and resize handles.
             let v = argument.split(separator: ",").compactMap { Double($0) }
@@ -1434,14 +1473,165 @@ enum DebugHooks {
             let parts = shape.rects.map { region, _ in region.rawValue }.joined(separator: ",")
             let focus = store.keyboardRegion?.rawValue ?? "-"
             FileHandle.standardError.write(Data("layout: \(store.settings.layout.rawValue) shown=\(parts) host=\(shape.switchesHost?.rawValue ?? "-") topLeft=\(shape.topLeft?.rawValue ?? "-") focus=\(focus) toast=\(store.toast ?? "-")\n".utf8))
+            let flow = store.layoutFlow
+            let active = store.activeCustomLayout
+            let editor = flow.editor
+            let hidden = (editor?.draft.hidden ?? store.currentHiddenSet).map(\.rawValue).sorted().joined(separator: ",")
+            let planLine = store.layoutDisplayPlan?.treeLine ?? "-"
+            let dragLine: String
+            if let drag = flow.drag {
+                dragLine = "\(drag.region.rawValue)/\(drag.mode == .edit ? "edit" : "quick") lifted=\(drag.lifted) target=\(drag.target?.rawValue ?? "-") side=\(drag.side?.rawValue ?? "-") valid=\(drag.valid)"
+            } else {
+                dragLine = "-"
+            }
+            let dividerLine: String
+            if let divider = flow.dividerDrag {
+                dividerLine = "\(divider.divider.identity) edit=\(divider.isEdit) changed=\(divider.changed)"
+            } else {
+                dividerLine = "-"
+            }
+            let deletedNames = flow.deleted.map(\.removed.layout.name).joined(separator: ",")
+            let toolbar = flow.toolbarOrigin.map { "\(Int($0.x)),\(Int($0.y))" } ?? "default"
+            let toolbarFrame = flow.toolbarFrame == .zero ? "-" : "\(Int(flow.toolbarFrame.minX)),\(Int(flow.toolbarFrame.minY)),\(Int(flow.toolbarFrame.width)),\(Int(flow.toolbarFrame.height))"
+            let detail = "  custom: active=\(active?.id ?? "-") name=\(active?.name ?? "-") editing=\(editor != nil) new=\(editor?.isNew ?? false) editingName=\(editor?.draft.name ?? "-") hidden=[\(hidden)] folded=\(editor?.draft.graphFolded ?? store.graphFolded) presetFolded=\(store.settings.presetGraphFolded) undo=\(editor?.undoStack.count ?? 0) redo=\(editor?.redoStack.count ?? 0) drag=[\(dragLine)] divider=[\(dividerLine)] modifier=\(store.settings.layoutLibrary.modifier.rawValue) modifierHeld=\(flow.modifierHeld) quickHover=\(flow.quickHover?.rawValue ?? "-") editHover=\(flow.editHover?.rawValue ?? "-") toolbar=\(toolbar) toolbarFrame=\(toolbarFrame) deleted=[\(deletedNames)] plan=\(planLine)\n"
+            FileHandle.standardError.write(Data(detail.utf8))
             // Where the dividers are in this window (points from the top-left), and which window has the keyboard.
             if let bounds = store.window?.contentView?.bounds {
-                let solved = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: CGRect(origin: .zero, size: bounds.size),
+                let workspace = StoreLayoutDebug.bounds(store)
+                let solved: WindowLayout.Solution
+                if store.layoutDisplayPlan != nil {
+                    solved = store.layoutSolution(in: workspace, header: store.titlebarHeight + 1)
+                } else {
+                    solved = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: CGRect(origin: .zero, size: bounds.size),
                                                 sizes: store.settings.layoutSizes, header: store.titlebarHeight + 1)
-                let lines = solved.dividers.map { "\($0.key)@\(Int($0.line.midX)),\(Int($0.line.midY))=\(Int($0.length))" }.joined(separator: " ")
+                }
+                let lines = solved.dividers.map { "\($0.identity)@\(Int($0.line.midX)),\(Int($0.line.midY))=\(Int($0.length))" }.joined(separator: " ")
                 let key = NSApp.keyWindow.map { String(describing: type(of: $0)) } ?? "none"
                 FileHandle.standardError.write(Data("  dividers: \(lines) key=\(key)\n".utf8))
+                let rects = solved.rects.map { region, rect in
+                    "\(region.rawValue)=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))"
+                }.joined(separator: " ")
+                FileHandle.standardError.write(Data("  rects: \(rects) bounds=\(Int(workspace.width))x\(Int(workspace.height)) anchor=\(store.viewer.container?.pendingReadingAnchor.map { "\($0.row):\(String(format: "%.2f", $0.fraction)):\($0.edge.rawValue)" } ?? "-") scrollY=\(Int(store.viewer.container?.scrollY ?? -1))\n".utf8))
             }
+        case "newlayout": _ = store.startNewCustomLayout()
+        case "editlayout": _ = store.startEditingCustomLayout()
+        case "cancellayout":
+            if store.layoutFlow.drag != nil || store.layoutFlow.dividerDrag != nil {
+                store.cancelLayoutGesture()
+            } else {
+                store.cancelLayoutEdit()
+            }
+        case "donelayout": _ = store.finishLayoutEdit()
+        case "editname": store.setLayoutEditName(argument)
+        case "layoutundo": _ = store.undoLayoutEdit()
+        case "layoutredo": _ = store.redoLayoutEdit()
+        case "editvisibility":
+            if let region = WindowLayout.Region(rawValue: argument) { store.editToggleRegion(region) }
+        case "selectlayout":
+            if store.settings.layoutLibrary.layout(argument) != nil {
+                store.selectCustomLayout(argument)
+            } else if let preset = WindowLayout.Preset(rawValue: argument) {
+                store.selectPresetLayout(preset)
+            }
+        case "renamecustom":
+            let halves = argument.split(separator: ":", maxSplits: 1).map(String.init)
+            if halves.count == 2 { _ = store.renameCustomLayout(halves[0], to: halves[1]) }
+        case "copycustom":
+            let halves = argument.split(separator: ":", maxSplits: 1).map(String.init)
+            if halves.count == 2 { _ = store.copyCustomLayout(halves[0], named: halves[1]) }
+        case "deletecustom": store.deleteCustomLayout(argument)
+        case "undodelete": store.undoDeleteCustomLayout()
+        case "dismissdelete": store.dismissDeletionNotice()
+        case "layoutmodifier":
+            switch argument {
+            case "option": store.layoutModifierFlagsChanged(.option)
+            case "shift": store.layoutModifierFlagsChanged(.shift)
+            case "none": store.layoutModifierFlagsChanged([])
+            case "setoption": store.setLayoutModifier(.option)
+            case "setshift": store.setLayoutModifier(.shift)
+            default: break
+            }
+        case "quickundo": store.undoQuickLayoutMove()
+        case "layoutdrag", "quickcancel":
+            // "layoutdrag:terminal:viewer:left" drags a panel in the active custom layout (quick) or the draft (edit)
+            // from its header/centre onto that side of a target panel, through the same handlers the window uses.
+            let pieces = argument.split(separator: ":").map(String.init)
+            let bounds = StoreLayoutDebug.bounds(store)
+            guard pieces.count >= 1, let region = WindowLayout.Region(rawValue: pieces[0]) else { break }
+            let editing = store.isEditingLayout
+            let quick = !editing && store.activeCustomLayout != nil
+            if quick {
+                let flags: NSEvent.ModifierFlags = store.settings.layoutLibrary.modifier == .option ? .option : .shift
+                store.layoutModifierFlagsChanged(flags)
+            }
+            guard let before = store.currentLayoutSolution(),
+                  let panel = before.rect(region) else {
+                FileHandle.standardError.write(Data("layoutdrag: no panel \(region.rawValue) in layout\n".utf8))
+                break
+            }
+            let start: CGPoint
+            if editing {
+                start = CGPoint(x: panel.midX, y: panel.midY)
+            } else if let header = store.layoutHeaderRect(for: region, in: before) {
+                start = CGPoint(x: header.midX, y: header.midY)
+            } else {
+                start = CGPoint(x: panel.midX, y: panel.midY)
+            }
+            store.layoutMouseMoved(to: start)
+            store.layoutMouseDown(at: start)
+            let nudge = CGPoint(x: min(bounds.maxX - 2, start.x + 9), y: min(bounds.maxY - 2, start.y + 9))
+            store.layoutMouseDragged(to: nudge)
+            if parts[0] == "quickcancel" {
+                store.layoutModifierFlagsChanged([])
+                store.layoutMouseUp(at: nudge)
+                break
+            }
+            guard pieces.count >= 3, let target = WindowLayout.Region(rawValue: pieces[1]),
+                  let side = WindowLayout.DockSide(rawValue: pieces[2]),
+                  let live = store.layoutFlow.drag?.livePlan else {
+                store.layoutMouseUp(at: nudge)
+                if quick { store.layoutModifierFlagsChanged([]) }
+                break
+            }
+            let liveSolution = WindowLayout.solve(live, shown: store.shownRegions, in: bounds, header: store.titlebarHeight + 1)
+            guard let targetRect = liveSolution.rect(target) else {
+                FileHandle.standardError.write(Data("layoutdrag: no target \(target.rawValue) after lifting\n".utf8))
+                store.layoutMouseUp(at: nudge)
+                if quick { store.layoutModifierFlagsChanged([]) }
+                break
+            }
+            let goal = WindowLayout.sidePoint(in: targetRect, side: side)
+            store.layoutMouseDragged(to: goal)
+            store.layoutMouseUp(at: goal)
+            if quick { store.layoutModifierFlagsChanged([]) }
+        case "layoutdividerdrag":
+            // "layoutdividerdrag:<index in the current solution>:<points moved>"
+            let pieces = argument.split(separator: ":").compactMap { Int($0) }
+            guard pieces.count == 2, let solution = store.currentLayoutSolution(),
+                  solution.dividers.indices.contains(pieces[0]) else { break }
+            let divider = solution.dividers[pieces[0]]
+            store.layoutDividerDragged(divider, translation: 0)
+            store.layoutDividerDragged(divider, translation: CGFloat(pieces[1]))
+            store.layoutDividerDragged(divider, translation: nil)
+        case "layouttoolbar":
+            // "layouttoolbar:x,y" moves the editor toolbar to that origin in layout points.
+            let xy = argument.split(separator: ",").compactMap { Double($0) }
+            if xy.count == 2, store.isEditingLayout {
+                store.layoutFlow.toolbarOrigin = CGPoint(x: xy[0], y: xy[1])
+            }
+        case "layouttoolbarmove":
+            // "layouttoolbarmove:dx,dy" nudges the toolbar from where it is.
+            let d = argument.split(separator: ",").compactMap { Double($0) }
+            if d.count == 2, store.isEditingLayout {
+                let bounds = StoreLayoutDebug.bounds(store)
+                let current = store.layoutToolbarOrigin(size: store.layoutFlow.toolbarFrame.size, in: bounds)
+                store.layoutFlow.toolbarOrigin = store.clampedLayoutToolbarOrigin(CGPoint(x: current.x + d[0], y: current.y + d[1]),
+                                                                                 size: store.layoutFlow.toolbarFrame.size, in: bounds)
+            }
+        case "layoutdeletenotice":
+            FileHandle.standardError.write(Data("layoutnotice: shown=\(store.layoutFlow.hasDeletedNotice) paused=\(store.layoutFlow.deletionPaused) names=\(store.layoutFlow.deleted.map(\.removed.layout.name).joined(separator: ","))\n".utf8))
+        case "layoutpause":
+            if argument == "pause" { store.pauseDeletionNotice() } else { store.resumeDeletionNotice() }
         case "minimap": if store.settings.showMinimap != (argument != "off") { store.viewer.toggleMinimap() } // "minimap:on|off" (#126)
         case "codecursor": if let cursor = CodeCursor(rawValue: argument) { store.viewer.setCodeCursor(cursor) } // "codecursor:block|bar|underline" (#128)
         case "wrap": if store.settings.wrapLines != (argument != "off") { store.viewer.toggleWrap() }
