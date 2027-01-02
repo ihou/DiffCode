@@ -104,4 +104,85 @@ final class LayoutReadingAnchorTests: XCTestCase {
         h.resize(width: 400)
         XCTAssertEqual(try XCTUnwrap(h.container.captureReadingAnchor()).edge, .top)
     }
+
+    /// Entering the editor arms the round's anchor and keeps it across temporary layout passes and panel drags until
+    /// the round ends.
+    @MainActor
+    func testEditorKeepsTheReadingAnchorUntilTheRoundEnds() async throws {
+        let defaults = ownDefaults()
+        let settings = Settings(defaults: defaults)
+        settings.wrapLines = true
+        var library = WindowLayout.LayoutLibrary()
+        let plan = WindowLayout.plan(for: .standard, sizes: WindowLayout.Sizes())
+        let card = try XCTUnwrap(library.add(name: "Review", plan: plan,
+                                             hidden: [.list, .terminal, .graph], graphFolded: false))
+        library.activeID = card.id
+        settings.layoutLibrary = library
+        let store = AppStore(settings: settings)
+        let container = CodeScrollContainer(frame: NSRect(x: 0, y: 0, width: 759, height: 320))
+        let window = NSWindow(contentRect: container.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = container
+        defer {
+            window.contentView = nil
+            window.close()
+            store.closeDown()
+        }
+        store.viewer.attach(container)
+        let lines = (0..<140).map { index in
+            "line \(index) " + String(repeating: "alpha beta gamma delta ", count: 12)
+        }
+        let doc = DiffDocument(left: .empty, right: TextBuffer(lines: lines), hunks: [],
+                               language: .detect(path: "a.txt"))
+        container.show(doc, mode: .single, preserveScroll: false)
+        container.layoutSubtreeIfNeeded()
+        container.canvas.flush()
+        store.setLayoutBounds(CGRect(x: 0, y: 0, width: 759, height: 320))
+        container.scroll(toY: 1200, animated: false)
+        let before = try XCTUnwrap(container.captureReadingAnchor())
+        XCTAssertEqual(before.edge, .center)
+
+        XCTAssertTrue(store.startEditingCustomLayout())
+        let editingAnchor = try XCTUnwrap(store.layoutFlow.editReadingAnchor)
+        XCTAssertEqual(editingAnchor.row, before.row)
+        XCTAssertEqual(container.pendingReadingAnchor, editingAnchor,
+                       "entering the editor arms its anchor straight away")
+        container.frame = NSRect(x: 0, y: 0, width: 420, height: 320)
+        container.layout()
+        container.canvas.flush()
+        let duringEdit = try XCTUnwrap(container.captureReadingAnchor())
+        XCTAssertEqual(duringEdit.row, editingAnchor.row)
+        XCTAssertEqual(duringEdit.fraction, editingAnchor.fraction, accuracy: 0.05)
+        store.cancelLayoutEdit()
+        XCTAssertEqual(container.pendingReadingAnchor, editingAnchor, "the anchor stays through the settle step")
+        store.releaseReadingAnchor(after: 0.05)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(container.pendingReadingAnchor, "it is let go once the round is over")
+
+        // A drag in the editor keeps the round's anchor: the lift fills the old room and the drop changes the tree.
+        container.scroll(toY: 1100, animated: false)
+        XCTAssertTrue(store.startEditingCustomLayout())
+        let dragAnchor = try XCTUnwrap(store.layoutFlow.editReadingAnchor)
+        let scrolled = try XCTUnwrap(container.captureReadingAnchor())
+        XCTAssertEqual(dragAnchor.row, scrolled.row)
+        let solution = try XCTUnwrap(store.currentLayoutSolution())
+        let sidebar = try XCTUnwrap(solution.rect(.sidebar))
+        let start = CGPoint(x: sidebar.midX, y: sidebar.midY)
+        store.layoutMouseDown(at: start)
+        store.layoutMouseDragged(to: CGPoint(x: start.x + 30, y: start.y))
+        XCTAssertEqual(store.layoutFlow.drag?.lifted, true)
+        XCTAssertEqual(container.pendingReadingAnchor, dragAnchor)
+        container.frame = NSRect(x: 0, y: 0, width: 380, height: 320)
+        container.layout()
+        container.canvas.flush()
+        let duringDrag = try XCTUnwrap(container.captureReadingAnchor())
+        XCTAssertEqual(duringDrag.row, dragAnchor.row)
+        XCTAssertEqual(duringDrag.fraction, dragAnchor.fraction, accuracy: 0.05)
+        store.cancelLayoutGesture()
+        XCTAssertEqual(container.pendingReadingAnchor, dragAnchor)
+        store.cancelLayoutEdit()
+        store.releaseReadingAnchor(after: 0.05)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(container.pendingReadingAnchor)
+    }
 }

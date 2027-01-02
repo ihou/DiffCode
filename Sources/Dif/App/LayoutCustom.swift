@@ -350,6 +350,475 @@ extension AppStore {
         settings.save()
     }
 
+    /// Starts a new layout copied from what is on screen now (its plan, sizes, visibility and folded graph), in edit
+    /// mode. Nothing is added to the cards until Done.
+    @discardableResult
+    func startNewCustomLayout() -> Bool {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard !terminals.isMaximized else {
+            showToast(L("Leave the maximized terminal before editing the layout.", "请先退出终端最大化，再编辑布局。"))
+            return false
+        }
+        let hidden = currentHiddenSet
+        let plan: WindowLayout.Plan
+        if let custom = activeCustomLayout {
+            plan = custom.plan
+        } else {
+            plan = WindowLayout.plan(for: settings.layout, sizes: settings.layoutPlanSizes)
+        }
+        let folded = settings.graphFolded
+        let suggestions = settings.layoutLibrary.suggestedName()
+        let source = WindowLayout.CustomLayout(id: "", name: suggestions, plan: plan, hidden: hidden, graphFolded: folded)
+        var draft = source
+        draft.id = "new"
+        let session = WindowLayout.LayoutEditSession(draft: draft, isNew: true, original: source)
+        layoutFlow.editReadingAnchor = captureReadingAnchor()
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        layoutFlow.previousResponder = window?.firstResponder
+        layoutFlow.selectionVersion += 1
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.editNotice = nil
+        layoutFlow.editHover = nil
+        layoutFlow.editor = session
+        return true
+    }
+
+    /// Enters full editing on the active custom layout, keeping its current arrangement on screen.
+    @discardableResult
+    func startEditingCustomLayout() -> Bool {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard !terminals.isMaximized else {
+            showToast(L("Leave the maximized terminal before editing the layout.", "请先退出终端最大化，再编辑布局。"))
+            return false
+        }
+        guard let active = activeCustomLayout else { return false }
+        let session = WindowLayout.LayoutEditSession(draft: active, isNew: false, original: active)
+        layoutFlow.editReadingAnchor = captureReadingAnchor()
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        layoutFlow.previousResponder = window?.firstResponder
+        layoutFlow.selectionVersion += 1
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.editNotice = nil
+        layoutFlow.editHover = nil
+        // The window's switches should match the saved layout when editing begins; it never re-lays out on entry.
+        applyLayoutHidden(active.hidden)
+        layoutFlow.editor = session
+        return true
+    }
+
+    /// Saves the edit round: new cards are created here, existing ones updated; the current arrangement is saved.
+    @discardableResult
+    func finishLayoutEdit() -> Bool {
+        guard let session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        let trimmed = session.draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            layoutFlow.editNotice = L("Please name the layout.", "请为布局取一个名字。")
+            return false
+        }
+        guard settings.layoutLibrary.nameIsAvailable(trimmed, excluding: session.isNew ? nil : session.draft.id) else {
+            layoutFlow.editNotice = L("Another layout has that name. Choose another.", "已有同名布局，请换个名字。")
+            return false
+        }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        var draft = session.draft
+        draft.name = trimmed
+        var library = settings.layoutLibrary
+        if session.isNew {
+            guard let added = library.add(name: trimmed, plan: draft.plan, hidden: draft.hidden, graphFolded: draft.graphFolded) else {
+                layoutFlow.editNotice = L("Another layout has that name. Choose another.", "已有同名布局，请换个名字。")
+                return false
+            }
+            if library.activeID == nil { library.lastPreset = settings.layout }
+            library.activeID = added.id
+            draft.id = added.id
+            settings.layoutLibrary = library
+        } else {
+            library.update(draft)
+            settings.layoutLibrary = library
+        }
+        if currentHiddenSet != draft.hidden {
+            animateLayoutSettle { applyLayoutHidden(draft.hidden) }
+        }
+        settings.graphFolded = draft.graphFolded
+        syncVisibilityFields(hidden: draft.hidden)
+        settings.save()
+        layoutFlow.editor = nil
+        layoutFlow.drag = nil
+        layoutFlow.editHover = nil
+        layoutFlow.editNotice = nil
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.selectionVersion += 1
+        restoreLayoutFocus()
+        releaseReadingAnchor(after: 0.6)
+        return true
+    }
+
+    /// Gives the keyboard back to whichever part had it before the editor took it, or to the usual panel when that
+    /// part has gone away.
+    private func restoreLayoutFocus() {
+        let previous = layoutFlow.previousResponder
+        layoutFlow.previousResponder = nil
+        if let window, let view = previous as? NSView, view.window === window, !(view is LayoutHitView) {
+            window.makeFirstResponder(view)
+        } else {
+            focusAfterHiding()
+        }
+    }
+
+    /// Discards this edit round: the saved layout and the window's previous visibility come back; a new draft makes
+    /// no card.
+    func cancelLayoutEdit() {
+        guard layoutFlow.editor != nil, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        let style = savedActiveLayoutStyle()
+        let restore = { [self] in
+            layoutFlow.editor = nil
+            layoutFlow.drag = nil
+            layoutFlow.editHover = nil
+            layoutFlow.editNotice = nil
+            layoutFlow.toolbarOrigin = nil
+            layoutFlow.toolbarFrame = .zero
+            settings.graphFolded = style.folded
+            applyLayoutHidden(style.hidden)
+        }
+        animateLayoutSettle(restore)
+        syncVisibilityFields(hidden: style.hidden)
+        settings.save()
+        restoreLayoutFocus()
+        releaseReadingAnchor(after: 0.6)
+    }
+
+    // MARK: - Full editor: visibility, undo and redo
+
+    /// Whether the panel list may toggle `region` now, and why not when it may not.
+    func editRegionAvailability(_ region: WindowLayout.Region) -> (available: Bool, reason: String?) {
+        if availableRegions.contains(region) { return (true, nil) }
+        if currentProject == nil { return (false, L("No project is open", "还没有打开项目")) }
+        if gitMissing { return (false, L("Git was not found", "未找到 git")) }
+        if currentProject?.needsAccess == true { return (false, L("The project's folder is not accessible", "项目文件夹没有访问权限")) }
+        if region == .terminal, !AppEnvironment.hasTerminal { return (false, L("Terminals are not available", "终端不可用")) }
+        return (false, L("Not available with this project", "当前项目不可用"))
+    }
+
+    /// Whether `region` may be hidden right now without leaving the window empty.
+    func canHideRegionInEdit(_ region: WindowLayout.Region) -> Bool {
+        guard let editor = layoutFlow.editor else { return false }
+        if editor.draft.hidden.contains(region) { return true }
+        let remaining = availableRegions.filter { !editor.draft.hidden.contains($0) && $0 != region }.count
+        return remaining >= 1
+    }
+
+    /// Shows or hides a panel in the draft; one visibility change is one undo step.
+    func editToggleRegion(_ region: WindowLayout.Region) {
+        guard let session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard availableRegions.contains(region) else { return }
+        let hiddenNow = session.draft.hidden
+        let showing = hiddenNow.contains(region)
+        if !showing, !canHideRegionInEdit(region) { return }
+        var newHidden = hiddenNow
+        if showing { newHidden.remove(region) } else { newHidden.insert(region) }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            var updated = session
+            updated.setHidden(newHidden)
+            layoutFlow.editor = updated
+            applyLayoutHidden(newHidden)
+        }
+        layoutFlow.editNotice = nil
+    }
+
+    @discardableResult
+    func undoLayoutEdit() -> Bool {
+        guard var session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard session.canUndo else { return false }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            _ = session.undo()
+            layoutFlow.editor = session
+            applyLayoutHidden(session.draft.hidden)
+        }
+        layoutFlow.editNotice = nil
+        return true
+    }
+
+    @discardableResult
+    func redoLayoutEdit() -> Bool {
+        guard var session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard session.canRedo else { return false }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            _ = session.redo()
+            layoutFlow.editor = session
+            applyLayoutHidden(session.draft.hidden)
+        }
+        layoutFlow.editNotice = nil
+        return true
+    }
+
+    /// Two- or three-letter name editing in the toolbar; the name is not part of the undo history.
+    func setLayoutEditName(_ name: String) {
+        guard var session = layoutFlow.editor else { return }
+        let limited = String(name.prefix(WindowLayout.LayoutLibrary.nameLimit))
+        guard session.draft.name != limited else { return }
+        session.draft.name = limited
+        layoutFlow.editor = session
+        layoutFlow.editNotice = nil
+    }
+
+    // MARK: - Pointer coordinates and hit tests
+
+    /// Window point to the workspace's top-left coordinates (below project tabs, beside the rail).
+    func layoutPoint(fromWindow location: NSPoint) -> CGPoint? {
+        guard let window, let content = window.contentView else { return nil }
+        let inContent = content.convert(location, from: nil)
+        let top = content.isFlipped ? inContent.y : content.bounds.height - inContent.y
+        return CGPoint(x: inContent.x - railWidth, y: top - tabsHeight)
+    }
+
+    /// Whether a point lies on a divider's grab strip (the line and six points either side).
+    func isOnLayoutDivider(_ point: CGPoint, in solution: WindowLayout.Solution) -> Bool {
+        let slack: CGFloat = 6
+        for divider in solution.dividers {
+            let line = divider.line
+            if divider.axis == .row {
+                if point.y >= line.minY - slack, point.y <= line.maxY + slack,
+                   abs(point.x - line.midX) <= slack { return true }
+            } else {
+                if point.x >= line.minX - slack, point.x <= line.maxX + slack,
+                   abs(point.y - line.midY) <= slack { return true }
+            }
+        }
+        return false
+    }
+
+    /// `rect` with the divider grab strips cut out; cursor rects and hover labels use these pieces so a divider keeps
+    /// its resize pointer and its own drag.
+    func layoutRectWithoutDividers(_ rect: CGRect, in solution: WindowLayout.Solution) -> [CGRect] {
+        let slack: CGFloat = 6
+        var pieces = [rect]
+        for divider in solution.dividers {
+            let line = divider.line
+            let band: CGRect
+            if divider.axis == .row {
+                band = CGRect(x: line.midX - slack, y: -10_000, width: slack * 2, height: 30_000)
+            } else {
+                band = CGRect(x: -10_000, y: line.midY - slack, width: 30_000, height: slack * 2)
+            }
+            var next: [CGRect] = []
+            for piece in pieces {
+                guard piece.intersects(band) else {
+                    next.append(piece)
+                    continue
+                }
+                if divider.axis == .row {
+                    let left = CGRect(x: piece.minX, y: piece.minY, width: max(0, band.minX - piece.minX), height: piece.height)
+                    let right = CGRect(x: band.maxX, y: piece.minY, width: max(0, piece.maxX - band.maxX), height: piece.height)
+                    if left.width > 0.5 { next.append(left) }
+                    if right.width > 0.5 { next.append(right) }
+                } else {
+                    let top = CGRect(x: piece.minX, y: piece.minY, width: piece.width, height: max(0, band.minY - piece.minY))
+                    let bottom = CGRect(x: piece.minX, y: band.maxY, width: piece.width, height: max(0, piece.maxY - band.maxY))
+                    if top.height > 0.5 { next.append(top) }
+                    if bottom.height > 0.5 { next.append(bottom) }
+                }
+            }
+            pieces = next
+        }
+        return pieces
+    }
+
+    /// The leaves a custom plan's thumbnail draws, whether shown or hidden.
+    func layoutPlanRegions(_ plan: WindowLayout.Plan) -> Set<WindowLayout.Region> {
+        Set(WindowLayout.regions(in: plan.root))
+    }
+
+    /// The editor toolbar's place: where it was dragged, kept inside the workspace, or the bottom centre by default.
+    func layoutToolbarDefaultOrigin(size: CGSize, in bounds: CGRect) -> CGPoint {
+        let margin: CGFloat = 14
+        return CGPoint(x: max(margin, ((bounds.width - size.width) / 2).rounded()),
+                       y: max(margin, bounds.height - size.height - 20))
+    }
+
+    func clampedLayoutToolbarOrigin(_ origin: CGPoint, size: CGSize, in bounds: CGRect) -> CGPoint {
+        let margin: CGFloat = 14
+        let maxX = max(margin, bounds.width - size.width - margin)
+        let maxY = max(margin, bounds.height - size.height - margin)
+        return CGPoint(x: min(max(margin, origin.x), maxX), y: min(max(margin, origin.y), maxY))
+    }
+
+    func layoutToolbarOrigin(size: CGSize, in bounds: CGRect) -> CGPoint {
+        guard let stored = layoutFlow.toolbarOrigin else {
+            return layoutToolbarDefaultOrigin(size: size, in: bounds)
+        }
+        return clampedLayoutToolbarOrigin(stored, size: size, in: bounds)
+    }
+
+    /// The toolbar keeps its measured frame for overlay hit testing; it does not need to drive a view update.
+    func setLayoutToolbarFrame(_ frame: CGRect) {
+        layoutFlow.toolbarFrame = frame
+    }
+
+    func layoutPanelRegion(at point: CGPoint, in solution: WindowLayout.Solution, skippingDividers: Bool) -> WindowLayout.Region? {
+        if skippingDividers, isOnLayoutDivider(point, in: solution) { return nil }
+        for (region, rect) in solution.rects where rect.contains(point) { return region }
+        return nil
+    }
+
+    /// Called by the AppKit overlay's hit test: whether the overlay should take a click at this layout point.
+    func layoutInteractionHitTest(_ point: CGPoint) -> Bool {
+        guard isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        if layoutFlow.toolbarFrame.insetBy(dx: -2, dy: -2).contains(point) { return false }
+        guard let solution = currentLayoutSolution() else { return false }
+        return layoutPanelRegion(at: point, in: solution, skippingDividers: true) != nil
+    }
+
+    // MARK: - Pointer events
+
+    func layoutMouseMoved(to point: CGPoint) {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard isEditingLayout else {
+            layoutFlow.editHover = nil
+            return
+        }
+        if layoutFlow.toolbarFrame.insetBy(dx: -2, dy: -2).contains(point) {
+            layoutFlow.editHover = nil
+        } else if let solution = currentLayoutSolution() {
+            layoutFlow.editHover = layoutPanelRegion(at: point, in: solution, skippingDividers: true)
+        }
+    }
+
+    func layoutMouseExited() {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        layoutFlow.editHover = nil
+    }
+
+    func layoutMouseDown(at point: CGPoint) {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard let solution = currentLayoutSolution(), let session = layoutFlow.editor else { return }
+        guard let region = layoutPanelRegion(at: point, in: solution, skippingDividers: true) else { return }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        let base = effectivePlan(session.draft.plan, folded: session.draft.graphFolded)
+        layoutFlow.editHover = region
+        layoutFlow.drag = LayoutDragState(region: region, start: point, pointer: point,
+                                          originalPlan: base, savedPlanBefore: session.draft.plan)
+    }
+
+    func layoutMouseDragged(to point: CGPoint) {
+        guard var drag = layoutFlow.drag else { return }
+        drag.pointer = point
+        if !drag.lifted {
+            let distance = hypot(point.x - drag.start.x, point.y - drag.start.y)
+            if distance < 4.5 {
+                layoutFlow.drag = drag
+                return
+            }
+            armCurrentReadingAnchor()
+            let shown = shownRegions
+            let bounds = layoutBounds
+            let header = Double(titlebarHeight) + 1
+            let removal = drag.originalPlan.removing(drag.region, shown: shown, in: bounds, header: header)
+            guard let removed = removal.plan, let lifted = removal.lifted else {
+                layoutFlow.drag = nil
+                return
+            }
+            drag.lifted = true
+            drag.livePlan = removed
+            drag.lift = lifted
+            animateLayoutLift { layoutFlow.drag = drag }
+            updateDragTarget(at: point)
+            return
+        }
+        layoutFlow.drag = drag
+        updateDragTarget(at: point)
+    }
+
+    private func updateDragTarget(at point: CGPoint) {
+        guard var drag = layoutFlow.drag, drag.lifted, let live = drag.livePlan, let lift = drag.lift else { return }
+        drag.pointer = point
+        let bounds = layoutBounds
+        let header = Double(titlebarHeight) + 1
+        let shown = shownRegions
+        guard bounds.width > 0, bounds.height > 0 else {
+            drag.target = nil; drag.side = nil; drag.valid = false; drag.candidate = nil
+            layoutFlow.drag = drag
+            return
+        }
+        let solution = WindowLayout.solve(live, shown: shown, in: bounds, header: header)
+        guard let hit = solution.rects.first(where: { $0.1.contains(point) }) else {
+            drag.target = nil; drag.side = nil; drag.valid = false; drag.candidate = nil
+            layoutFlow.drag = drag
+            return
+        }
+        let (target, rect) = hit
+        let side = WindowLayout.dockSide(at: point, in: rect)
+        if drag.target == target, drag.side == side {
+            layoutFlow.drag = drag
+            return
+        }
+        drag.target = target
+        drag.side = side
+        if let candidate = live.inserting(lift, onto: target, side: side, shown: shown, in: bounds, header: header) {
+            drag.candidate = candidate
+            drag.valid = true
+        } else {
+            drag.candidate = nil
+            drag.valid = false
+        }
+        layoutFlow.drag = drag
+    }
+
+    func layoutMouseUp(at point: CGPoint) {
+        guard var drag = layoutFlow.drag else { return }
+        drag.pointer = point
+        guard drag.lifted else {
+            layoutFlow.drag = nil
+            return
+        }
+        layoutFlow.drag = drag
+        updateDragTarget(at: point)
+        guard let finished = layoutFlow.drag else { return }
+        commitLayoutDrag(finished)
+    }
+
+    private func savedPlan(_ candidate: WindowLayout.Plan, for drag: LayoutDragState, folded: Bool) -> WindowLayout.Plan {
+        guard folded, let height = drag.savedPlanBefore.graphFixedLength else { return candidate }
+        return candidate.settingGraphLength(height)
+    }
+
+    private func commitLayoutDrag(_ drag: LayoutDragState) {
+        let candidate = drag.valid ? drag.candidate : nil
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        animateLayoutSettle {
+            if let candidate, var session = layoutFlow.editor {
+                let folded = session.draft.graphFolded
+                session.setPlan(savedPlan(candidate, for: drag, folded: folded))
+                layoutFlow.editor = session
+            }
+            layoutFlow.drag = nil
+        }
+    }
+
+    /// Cancels the drag in the air: Esc or the window losing focus.
+    func cancelLayoutDrag() {
+        guard let drag = layoutFlow.drag else { return }
+        if drag.lifted {
+            armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+            animateLayoutSettle { layoutFlow.drag = nil }
+        } else {
+            layoutFlow.drag = nil
+        }
+    }
+
+    /// Cancels whatever drag is running when the window loses focus or Escape is pressed.
+    func cancelLayoutGesture() {
+        if layoutFlow.dividerDrag != nil { cancelLayoutDividerDrag() }
+        if layoutFlow.drag != nil { cancelLayoutDrag() }
+        layoutFlow.editHover = nil
+    }
+
     // MARK: - Divider drags in custom layouts
 
     func layoutDividerDragged(_ divider: WindowLayout.Divider, translation: CGFloat?) {
