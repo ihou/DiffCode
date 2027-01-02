@@ -388,6 +388,230 @@ extension AppStore {
         settings.save()
     }
 
+    /// Starts a new layout copied from what is on screen now (its plan, sizes, visibility and folded graph), in edit
+    /// mode. Nothing is added to the cards until Done.
+    @discardableResult
+    func startNewCustomLayout() -> Bool {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard !terminals.isMaximized else {
+            showToast(L("Leave the maximized terminal before editing the layout.", "请先退出终端最大化，再编辑布局。"))
+            return false
+        }
+        clearQuickUndo()
+        layoutFlow.quickHover = nil
+        layoutFlow.modifierHeld = false
+        let hidden = currentHiddenSet
+        let plan: WindowLayout.Plan
+        if let custom = activeCustomLayout {
+            plan = custom.plan
+        } else {
+            plan = WindowLayout.plan(for: settings.layout, sizes: settings.layoutPlanSizes)
+        }
+        let folded = settings.graphFolded
+        let suggestions = settings.layoutLibrary.suggestedName()
+        let source = WindowLayout.CustomLayout(id: "", name: suggestions, plan: plan, hidden: hidden, graphFolded: folded)
+        var draft = source
+        draft.id = "new"
+        let session = WindowLayout.LayoutEditSession(draft: draft, isNew: true, original: source)
+        layoutFlow.editReadingAnchor = captureReadingAnchor()
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        layoutFlow.previousResponder = window?.firstResponder
+        layoutFlow.selectionVersion += 1
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.editNotice = nil
+        layoutFlow.editHover = nil
+        layoutFlow.editor = session
+        return true
+    }
+
+    /// Enters full editing on the active custom layout, keeping its current arrangement on screen.
+    @discardableResult
+    func startEditingCustomLayout() -> Bool {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard !terminals.isMaximized else {
+            showToast(L("Leave the maximized terminal before editing the layout.", "请先退出终端最大化，再编辑布局。"))
+            return false
+        }
+        guard let active = activeCustomLayout else { return false }
+        clearQuickUndo()
+        layoutFlow.quickHover = nil
+        layoutFlow.modifierHeld = false
+        let session = WindowLayout.LayoutEditSession(draft: active, isNew: false, original: active)
+        layoutFlow.editReadingAnchor = captureReadingAnchor()
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        layoutFlow.previousResponder = window?.firstResponder
+        layoutFlow.selectionVersion += 1
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.editNotice = nil
+        layoutFlow.editHover = nil
+        // The window's switches should match the saved layout when editing begins; it never re-lays out on entry.
+        applyLayoutHidden(active.hidden)
+        layoutFlow.editor = session
+        return true
+    }
+
+    /// Saves the edit round: new cards are created here, existing ones updated; the current arrangement is saved.
+    @discardableResult
+    func finishLayoutEdit() -> Bool {
+        guard let session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        let trimmed = session.draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            layoutFlow.editNotice = L("Please name the layout.", "请为布局取一个名字。")
+            return false
+        }
+        guard settings.layoutLibrary.nameIsAvailable(trimmed, excluding: session.isNew ? nil : session.draft.id) else {
+            layoutFlow.editNotice = L("Another layout has that name. Choose another.", "已有同名布局，请换个名字。")
+            return false
+        }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        var draft = session.draft
+        draft.name = trimmed
+        var library = settings.layoutLibrary
+        if session.isNew {
+            guard let added = library.add(name: trimmed, plan: draft.plan, hidden: draft.hidden, graphFolded: draft.graphFolded) else {
+                layoutFlow.editNotice = L("Another layout has that name. Choose another.", "已有同名布局，请换个名字。")
+                return false
+            }
+            if library.activeID == nil { library.lastPreset = settings.layout }
+            library.activeID = added.id
+            draft.id = added.id
+            settings.layoutLibrary = library
+        } else {
+            library.update(draft)
+            settings.layoutLibrary = library
+        }
+        if currentHiddenSet != draft.hidden {
+            animateLayoutSettle { applyLayoutHidden(draft.hidden) }
+        }
+        settings.graphFolded = draft.graphFolded
+        syncVisibilityFields(hidden: draft.hidden)
+        settings.save()
+        layoutFlow.editor = nil
+        layoutFlow.drag = nil
+        layoutFlow.editHover = nil
+        layoutFlow.editNotice = nil
+        layoutFlow.toolbarOrigin = nil
+        layoutFlow.toolbarFrame = .zero
+        layoutFlow.selectionVersion += 1
+        restoreLayoutFocus()
+        releaseReadingAnchor(after: 0.6)
+        return true
+    }
+
+    /// Gives the keyboard back to whichever part had it before the editor took it, or to the usual panel when that
+    /// part has gone away.
+    private func restoreLayoutFocus() {
+        let previous = layoutFlow.previousResponder
+        layoutFlow.previousResponder = nil
+        if let window, let view = previous as? NSView, view.window === window, !(view is LayoutHitView) {
+            window.makeFirstResponder(view)
+        } else {
+            focusAfterHiding()
+        }
+    }
+
+    /// Discards this edit round: the saved layout and the window's previous visibility come back; a new draft makes
+    /// no card.
+    func cancelLayoutEdit() {
+        guard layoutFlow.editor != nil, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        let style = savedActiveLayoutStyle()
+        let restore = { [self] in
+            layoutFlow.editor = nil
+            layoutFlow.drag = nil
+            layoutFlow.editHover = nil
+            layoutFlow.editNotice = nil
+            layoutFlow.toolbarOrigin = nil
+            layoutFlow.toolbarFrame = .zero
+            settings.graphFolded = style.folded
+            applyLayoutHidden(style.hidden)
+        }
+        animateLayoutSettle(restore)
+        syncVisibilityFields(hidden: style.hidden)
+        settings.save()
+        restoreLayoutFocus()
+        releaseReadingAnchor(after: 0.6)
+    }
+
+    // MARK: - Full editor: visibility, undo and redo
+
+    /// Whether the panel list may toggle `region` now, and why not when it may not.
+    func editRegionAvailability(_ region: WindowLayout.Region) -> (available: Bool, reason: String?) {
+        if availableRegions.contains(region) { return (true, nil) }
+        if currentProject == nil { return (false, L("No project is open", "还没有打开项目")) }
+        if gitMissing { return (false, L("Git was not found", "未找到 git")) }
+        if currentProject?.needsAccess == true { return (false, L("The project's folder is not accessible", "项目文件夹没有访问权限")) }
+        if region == .terminal, !AppEnvironment.hasTerminal { return (false, L("Terminals are not available", "终端不可用")) }
+        return (false, L("Not available with this project", "当前项目不可用"))
+    }
+
+    /// Whether `region` may be hidden right now without leaving the window empty.
+    func canHideRegionInEdit(_ region: WindowLayout.Region) -> Bool {
+        guard let editor = layoutFlow.editor else { return false }
+        if editor.draft.hidden.contains(region) { return true }
+        let remaining = availableRegions.filter { !editor.draft.hidden.contains($0) && $0 != region }.count
+        return remaining >= 1
+    }
+
+    /// Shows or hides a panel in the draft; one visibility change is one undo step.
+    func editToggleRegion(_ region: WindowLayout.Region) {
+        guard let session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard availableRegions.contains(region) else { return }
+        let hiddenNow = session.draft.hidden
+        let showing = hiddenNow.contains(region)
+        if !showing, !canHideRegionInEdit(region) { return }
+        var newHidden = hiddenNow
+        if showing { newHidden.remove(region) } else { newHidden.insert(region) }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            var updated = session
+            updated.setHidden(newHidden)
+            layoutFlow.editor = updated
+            applyLayoutHidden(newHidden)
+        }
+        layoutFlow.editNotice = nil
+    }
+
+    @discardableResult
+    func undoLayoutEdit() -> Bool {
+        guard var session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard session.canUndo else { return false }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            _ = session.undo()
+            layoutFlow.editor = session
+            applyLayoutHidden(session.draft.hidden)
+        }
+        layoutFlow.editNotice = nil
+        return true
+    }
+
+    @discardableResult
+    func redoLayoutEdit() -> Bool {
+        guard var session = layoutFlow.editor, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        guard session.canRedo else { return false }
+        armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        withAnimation(layoutLayoutAnimation()) {
+            _ = session.redo()
+            layoutFlow.editor = session
+            applyLayoutHidden(session.draft.hidden)
+        }
+        layoutFlow.editNotice = nil
+        return true
+    }
+
+    /// Two- or three-letter name editing in the toolbar; the name is not part of the undo history.
+    func setLayoutEditName(_ name: String) {
+        guard var session = layoutFlow.editor else { return }
+        let limited = String(name.prefix(WindowLayout.LayoutLibrary.nameLimit))
+        guard session.draft.name != limited else { return }
+        session.draft.name = limited
+        layoutFlow.editor = session
+        layoutFlow.editNotice = nil
+    }
+
     // MARK: - Pointer coordinates and hit tests
 
     /// Window point to the workspace's top-left coordinates (below project tabs, beside the rail).
@@ -465,6 +689,37 @@ extension AppStore {
             pieces = next
         }
         return pieces
+    }
+
+    /// The leaves a custom plan's thumbnail draws, whether shown or hidden.
+    func layoutPlanRegions(_ plan: WindowLayout.Plan) -> Set<WindowLayout.Region> {
+        Set(WindowLayout.regions(in: plan.root))
+    }
+
+    /// The editor toolbar's place: where it was dragged, kept inside the workspace, or the bottom centre by default.
+    func layoutToolbarDefaultOrigin(size: CGSize, in bounds: CGRect) -> CGPoint {
+        let margin: CGFloat = 14
+        return CGPoint(x: max(margin, ((bounds.width - size.width) / 2).rounded()),
+                       y: max(margin, bounds.height - size.height - 20))
+    }
+
+    func clampedLayoutToolbarOrigin(_ origin: CGPoint, size: CGSize, in bounds: CGRect) -> CGPoint {
+        let margin: CGFloat = 14
+        let maxX = max(margin, bounds.width - size.width - margin)
+        let maxY = max(margin, bounds.height - size.height - margin)
+        return CGPoint(x: min(max(margin, origin.x), maxX), y: min(max(margin, origin.y), maxY))
+    }
+
+    func layoutToolbarOrigin(size: CGSize, in bounds: CGRect) -> CGPoint {
+        guard let stored = layoutFlow.toolbarOrigin else {
+            return layoutToolbarDefaultOrigin(size: size, in: bounds)
+        }
+        return clampedLayoutToolbarOrigin(stored, size: size, in: bounds)
+    }
+
+    /// The toolbar keeps its measured frame for overlay hit testing; it does not need to drive a view update.
+    func setLayoutToolbarFrame(_ frame: CGRect) {
+        layoutFlow.toolbarFrame = frame
     }
 
     func layoutPanelRegion(at point: CGPoint, in solution: WindowLayout.Solution, skippingDividers: Bool) -> WindowLayout.Region? {

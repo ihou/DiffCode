@@ -146,6 +146,9 @@ struct RootView: View {
             }
             LayoutInteractionOverlay(store: store)
                 .frame(width: max(0, bounds.width), height: max(0, bounds.height))
+            if store.isEditingLayout {
+                LayoutEditorToolbar(bounds: bounds)
+            }
         }
         .coordinateSpace(name: "layoutSpace")
         .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)

@@ -387,3 +387,247 @@ private struct BottomPill: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+// MARK: - Editor toolbar
+
+private struct ToolbarFrameKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.size != .zero { value = next }
+    }
+}
+
+/// The floating bar of the full editor: name, undo and redo, the panel list, Cancel and Done. The grip moves it around
+/// the workspace; while a panel is carried it fades back and yields the pointer so it never hides a target.
+struct LayoutEditorToolbar: View {
+    let bounds: CGRect
+    @Environment(AppStore.self) private var store
+    @State private var toolbarSize = CGSize.zero
+    @State private var dragStartOrigin: CGPoint?
+    @State private var showPanels = false
+
+    var body: some View {
+        let flow = store.layoutFlow
+        let editor = flow.editor
+        let pointer = flow.drag?.pointer
+        let nearToolbar = flow.drag?.lifted == true && pointer != nil && flow.toolbarFrame != .zero
+            && flow.toolbarFrame.insetBy(dx: -24, dy: -24).contains(pointer!)
+        let yielding = nearToolbar
+        let origin = store.layoutToolbarOrigin(size: toolbarSize, in: bounds)
+        VStack(spacing: 6) {
+            if let notice = flow.editNotice {
+                Text(notice)
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 24)
+                    .background(Capsule().fill(Color.red.opacity(0.9)))
+                    .shadow(color: .black.opacity(0.2), radius: 5, y: 2)
+            }
+            toolbarBody(editor: editor)
+        }
+        .fixedSize()
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ToolbarFrameKey.self, value: proxy.frame(in: .named("layoutSpace")))
+            }
+        )
+        .onPreferenceChange(ToolbarFrameKey.self) { frame in
+            store.setLayoutToolbarFrame(frame)
+            if abs(frame.width - toolbarSize.width) > 0.5 || abs(frame.height - toolbarSize.height) > 0.5 {
+                toolbarSize = frame.size
+            }
+        }
+        .opacity(toolbarSize == .zero ? 0 : (yielding ? 0.12 : 1))
+        .allowsHitTesting(!yielding && toolbarSize != .zero)
+        .offset(x: origin.x, y: origin.y)
+        .animation(.easeOut(duration: 0.12), value: yielding)
+    }
+
+    @ViewBuilder
+    private func toolbarBody(editor: WindowLayout.LayoutEditSession?) -> some View {
+        HStack(spacing: 5) {
+            grip
+            TextField(L("Layout name", "布局名称"), text: nameBinding)
+                .textFieldStyle(.plain)
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .padding(.horizontal, 7)
+                .frame(width: UI.s(Localization.isChinese ? 132 : 154), height: 26)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difWindow.opacity(0.85)))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
+                .onSubmit { _ = store.finishLayoutEdit() }
+            separator
+            IconButton(symbol: "arrow.uturn.backward", help: L("Undo (⌘Z)", "撤销 (⌘Z)"),
+                       size: 12, isEnabled: editor?.canUndo == true) {
+                _ = store.undoLayoutEdit()
+            }
+            IconButton(symbol: "arrow.uturn.forward", help: L("Redo (⌘⇧Z)", "重做 (⌘⇧Z)"),
+                       size: 12, isEnabled: editor?.canRedo == true) {
+                _ = store.redoLayoutEdit()
+            }
+            separator
+            Button { showPanels.toggle() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.ui(size: 11.5, weight: .medium))
+                    Text(L("Panels", "面板"))
+                        .font(.ui(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                }
+                .foregroundStyle(Color.difText2)
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(showPanels ? Color.difHover : Color.clear))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L("Show or hide panels", "显示或隐藏面板"))
+            .popover(isPresented: $showPanels, arrowEdge: .top) {
+                LayoutPanelsPopover()
+                    .environment(store)
+            }
+            separator
+            Button {
+                store.cancelLayoutEdit()
+            } label: {
+                Text(L("Cancel", "取消"))
+                    .font(.ui(size: 12, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L("Discard this edit round", "放弃本轮编辑"))
+            Button {
+                _ = store.finishLayoutEdit()
+            } label: {
+                Text(L("Done", "完成"))
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difAccent))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L("Save this layout", "保存这份布局"))
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 38)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.difElevated)
+                .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
+    }
+
+    private var grip: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.difText3)
+            .frame(width: 22, height: 26)
+            .contentShape(Rectangle())
+            .help(L("Drag to move the toolbar", "拖动移动工具栏"))
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("layoutSpace"))
+                    .onChanged { value in
+                        let current = store.layoutToolbarOrigin(size: toolbarSize, in: bounds)
+                        if dragStartOrigin == nil { dragStartOrigin = current }
+                        let base = dragStartOrigin ?? current
+                        let proposed = CGPoint(x: base.x + value.translation.width,
+                                               y: base.y + value.translation.height)
+                        store.layoutFlow.toolbarOrigin = store.clampedLayoutToolbarOrigin(proposed, size: toolbarSize, in: bounds)
+                    }
+                    .onEnded { _ in dragStartOrigin = nil }
+            )
+    }
+
+    private var separator: some View {
+        Rectangle().fill(Color.difHairline).frame(width: 1, height: 18)
+    }
+
+    private var nameBinding: Binding<String> {
+        Binding(get: { store.layoutFlow.editor?.draft.name ?? "" },
+                set: { store.setLayoutEditName($0) })
+    }
+}
+
+private struct LayoutPanelsPopover: View {
+    @Environment(AppStore.self) private var store
+    private let order: [WindowLayout.Region] = [.sidebar, .list, .graph, .terminal, .viewer]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Panels", "面板"))
+                .font(.ui(size: 13, weight: .semibold))
+                .foregroundStyle(Color.difText)
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(order, id: \.self) { region in
+                    row(region)
+                }
+            }
+            Text(L("At least one usable panel always stays.", "窗口里至少要留一块可用面板。"))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: UI.s(Localization.isChinese ? 254 : 286), alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func row(_ region: WindowLayout.Region) -> some View {
+        let availability = store.editRegionAvailability(region)
+        let hidden = store.layoutFlow.editor?.draft.hidden.contains(region) ?? false
+        let shown = !hidden
+        let enabled = availability.available && (hidden || store.canHideRegionInEdit(region))
+        HStack(spacing: 8) {
+            Image(systemName: store.layoutRegionSymbol(region))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(availability.available ? Color.difText2 : Color.difText3)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(store.layoutRegionTitle(region))
+                    .font(.ui(size: 12.5, weight: .medium))
+                    .foregroundStyle(availability.available ? Color.difText : Color.difText3)
+                if let reason = availability.reason {
+                    Text(reason)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            if availability.available {
+                Button {
+                    store.editToggleRegion(region)
+                } label: {
+                    Image(systemName: shown ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(enabled ? (shown ? Color.difAccent : Color.difText2) : Color.difText3.opacity(0.5))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+                .help(shown ? L("Hide this panel", "隐藏这块面板") : L("Show this panel", "显示这块面板"))
+            } else {
+                Text(L("Unavailable", "不可用"))
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 6)
+                    .frame(height: 18)
+                    .background(Capsule().fill(Color.difHover))
+            }
+        }
+        .frame(minHeight: 30)
+        .opacity(availability.available ? 1 : 0.7)
+    }
+}
