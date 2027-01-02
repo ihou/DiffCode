@@ -37,11 +37,14 @@ struct RootView: View {
                 let tabs = store.tabsHeight, rail = store.railWidth
                 let bounds = CGRect(x: 0, y: 0, width: max(0, proxy.size.width - rail), height: max(0, proxy.size.height - tabs))
                 let header = Double(store.titlebarHeight + 1)
-                let preview = dragPreview.flatMap {
+                let preview = store.layoutDisplayPlan == nil ? dragPreview.flatMap {
                     $0.matches(preset: store.settings.layout, shown: store.shownRegions, bounds: bounds, header: header) ? $0.sizes : nil
+                } : nil
+                let customSolution = store.layoutDisplayPlan.map {
+                    WindowLayout.solve($0, shown: store.shownRegions, in: bounds, header: header)
                 }
-                let layout = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: bounds,
-                                                sizes: preview ?? store.settings.layoutSizes, header: header)
+                let layout = customSolution ?? WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: bounds,
+                                                                  sizes: preview ?? store.settings.layoutSizes, header: header)
                 ZStack(alignment: .topLeading) {
                     parts(layout, bounds: bounds, header: header)
                         .onChange(of: layout.rect(.viewer)) { _, rect in
@@ -58,8 +61,14 @@ struct RootView: View {
                     }
                 }
                 .onChange(of: store.settings.layout) { _, _ in cancelPreview() }
+                .onChange(of: store.activeCustomLayout?.id) { _, _ in cancelPreview() }
+                .onChange(of: store.isEditingLayout) { _, _ in cancelPreview() }
                 .onChange(of: store.shownRegions) { _, _ in cancelPreview() }
-                .onChange(of: bounds.size) { _, _ in cancelPreview() }
+                .onChange(of: bounds) { _, newBounds in
+                    store.setLayoutBounds(newBounds)
+                    cancelPreview()
+                }
+                .onAppear { store.setLayoutBounds(bounds) }
                 .onChange(of: store.titlebarHeight) { _, _ in cancelPreview() }
             }
             .pointsOutFeatures()
@@ -108,7 +117,7 @@ struct RootView: View {
                     let maximized = store.terminals.isMaximized
                     let still = store.terminals.still
                     if let rect = maximized ? bounds : layout.rect(.terminal) {
-                        TerminalPanel(project: project, column: store.settings.layout.terminalColumn,
+                        TerminalPanel(project: project, column: store.layoutTerminalColumn,
                                       atTop: layout.atTop(.terminal), maximized: maximized)
                             .placed(in: rect)
                             .opacity(still == nil ? 1 : 0)
@@ -116,7 +125,7 @@ struct RootView: View {
                             .zIndex(maximized ? 5 : 0)
                     }
                     if let still, let docked = layout.rect(.terminal) {
-                        TerminalPanel(project: project, column: store.settings.layout.terminalColumn,
+                        TerminalPanel(project: project, column: store.layoutTerminalColumn,
                                       atTop: layout.atTop(.terminal), maximized: still.maximized,
                                       still: still)
                             .placed(in: still.grown ? bounds : docked)
@@ -127,14 +136,23 @@ struct RootView: View {
             } else if store.hasStarted {
                 WelcomeView().placed(in: viewerRect)
             }
+            if store.isEditingLayout {
+                LayoutFeedbackLayer(bounds: bounds, header: header)
+            }
             if !store.terminals.isMaximized {
-                ForEach(layout.dividers, id: \.key) { divider in
+                ForEach(layout.dividers, id: \.identity) { divider in
                     LayoutDivider(divider: divider, layout: layout, preset: store.settings.layout,
                                   shown: store.shownRegions, bounds: bounds, header: header, previewReset: previewReset,
                                   preview: $dragPreview)
                 }
             }
+            if store.isEditingLayout {
+                LayoutInteractionOverlay(store: store)
+                    .frame(width: max(0, bounds.width), height: max(0, bounds.height))
+                LayoutEditorToolbar(bounds: bounds)
+            }
         }
+        .coordinateSpace(name: "layoutSpace")
         .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
         .clipped()
     }
@@ -211,6 +229,15 @@ struct WindowOverlays: View {
             .allowsHitTesting(store.toastAction != nil)
             .zIndex(20)
         }
+
+        if store.layoutFlow.hasDeletedNotice {
+            VStack {
+                Spacer()
+                LayoutDeletionNotice()
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(19)
+        }
     }
 }
 
@@ -232,7 +259,12 @@ private struct LayoutDivider: View {
     var body: some View {
         let settings = store.settings
         let upright = divider.axis == .row
+        let custom = store.layoutDisplayPlan != nil
         DividerGrip(axis: upright ? .columns : .rows, color: upright ? .difBorder : .difHairline) { translation in
+            if custom {
+                store.layoutDividerDragged(divider, translation: translation)
+                return
+            }
             if preset == .horizontal {
                 dragHorizontal(translation, settings: settings)
                 return

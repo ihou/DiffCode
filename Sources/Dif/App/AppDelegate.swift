@@ -361,7 +361,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func undoTypingOrEdit(_ sender: Any?) {
         if let manager = textUndoManager {
             if manager.canUndo { manager.undo() }
-        } else if let canvas = editingCanvas, canvas.canUndoTyping, !store.undoesOverwriting {
+            return
+        }
+        if let layout = layoutEditingStore {
+            _ = layout.undoLayoutEdit()
+            return
+        }
+        if let canvas = editingCanvas, canvas.canUndoTyping, !store.undoesOverwriting {
             // Typing in the diff, and changes rolled back there.
             store.viewer.markdownView?.textView.commitComposition()
             canvas.undoTyping()
@@ -374,10 +380,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func redoTyping(_ sender: Any?) {
         if let manager = textUndoManager {
             if manager.canRedo { manager.redo() }
-        } else if let canvas = editingCanvas, canvas.canRedoTyping {
+            return
+        }
+        if let layout = layoutEditingStore {
+            _ = layout.redoLayoutEdit()
+            return
+        }
+        if let canvas = editingCanvas, canvas.canRedoTyping {
             store.viewer.markdownView?.textView.commitComposition()
             canvas.redoTyping()
         }
+    }
+
+    /// The window whose layout is being edited, when one is.
+    private var layoutEditingStore: AppStore? {
+        if let active = stores.first(where: { $0.window?.isKeyWindow == true && $0.isEditingLayout }) { return active }
+        return store.isEditingLayout ? store : nil
     }
 
     /// The undo stack of the text field being typed in, if one is.
@@ -399,6 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for store in stores { store.discardLayoutTransients() }
         mainStore.settings.save()
         for store in stores {
             store.stopClones()
@@ -431,6 +450,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store?.lookAgainForCodexTurns()
     }
 
+    /// A window lost the keyboard, perhaps another app took it: a panel or divider being dragged goes back.
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, let store = store(for: window), store.window === window else { return }
+        store.cancelLayoutGesture()
+    }
+
     /// The next file's window opens as large as this one was made.
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, store(for: window)?.singleFile != nil else { return }
@@ -438,6 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        stores.forEach { $0.cancelLayoutGesture() }
         stores.forEach { $0.terminals.leftFront() }
         stores.forEach { $0.visibilityChanged() }
     }
@@ -749,6 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let store = folderWindows[index].store
         folderWindows.remove(at: index)
         closeAgreed.remove(ObjectIdentifier(window))
+        store.discardLayoutTransients()
         store.closeDown()
         window.delegate = nil
         // After the close has run its course: the interface goes, and with it what it holds of the store.
@@ -773,13 +800,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Events
 
-    /// Watches for a double tap of Shift (Search Everywhere) and Escape while a popup is open.
+    /// Watches for a double tap of Shift (Search Everywhere), Escape and ⌘Z / ⌘⇧Z while editing a layout, and
+    /// Escape while a popup is open.
     private func installEventMonitor() {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .leftMouseDown]) { [weak self] event in
             guard let self else { return event }
-            let store = self.store(for: event.window) ?? self.store
+            let matched = self.store(for: event.window)
+            let store = matched ?? self.store
+            let keyStore: AppStore? = matched ?? (event.window == nil ? self.store : nil)
             switch event.type {
             case .flagsChanged:
+                // Shift still modifies typing and Redo, but a double tap must not open a project search over the editor.
+                if store.isEditingLayout {
+                    self.shiftDownAt = nil
+                    self.lastShiftTap = nil
+                    return event
+                }
                 let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
                 let isShift = event.keyCode == 56 || event.keyCode == 60
                 if isShift, flags == .shift {
@@ -801,10 +837,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.shiftDownAt = nil
                 self.lastShiftTap = nil
                 // Escape while an input method composes is the input method's: it drops the composition.
-                let composing = (store.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
-                if event.keyCode == 53, store.popup != nil, !composing {
-                    store.dismissPopup()
-                    return nil
+                let activeWindow = keyStore?.window ?? store.window
+                let composing = (activeWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+                if event.keyCode == 53, !composing {
+                    if let keyStore, keyStore.layoutFlow.drag != nil || keyStore.layoutFlow.dividerDrag != nil {
+                        keyStore.cancelLayoutGesture()
+                        return nil
+                    }
+                    if let keyStore, keyStore.popup == nil, keyStore.isEditingLayout,
+                       !(keyStore.window?.firstResponder is NSTextView) {
+                        keyStore.cancelLayoutEdit()
+                        return nil
+                    }
+                    if store.popup != nil {
+                        store.dismissPopup()
+                        return nil
+                    }
+                }
+                if let keyStore, keyStore.isEditingLayout, !(keyStore.window?.firstResponder is NSTextView) {
+                    let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                    if mods.contains(.command), !mods.contains(.option), !mods.contains(.control),
+                       event.charactersIgnoringModifiers?.lowercased() == "z" {
+                        if mods.contains(.shift) { _ = keyStore.redoLayoutEdit() } else { _ = keyStore.undoLayoutEdit() }
+                        return nil
+                    }
                 }
             default:
                 self.shiftDownAt = nil
@@ -815,6 +871,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: Menu
+
+    /// Keep workspace commands out of a layout edit, including key equivalents that AppKit handles before keyDown.
+    /// Text editing, layout undo/redo and standard window commands keep their normal targets.
+    private func workspaceItem(_ title: String, key: String, modifiers: NSEvent.ModifierFlags,
+                               enabled: ((AppStore) -> Bool)? = nil, action: @escaping (AppStore) -> Void) -> ClosureMenuItem {
+        let item = ClosureMenuItem(title, key: key, modifiers: modifiers) { [weak self] in
+            guard let store = self?.store, !store.isEditingLayout else { return }
+            action(store)
+        }
+        item.enabledWhen = { [weak self] in
+            guard let store = self?.store, !store.isEditingLayout else { return false }
+            return enabled?(store) ?? true
+        }
+        return item
+    }
 
     private func buildMenu() {
         let main = NSMenu()
@@ -853,16 +924,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(withTitle: L("Paste", "粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: L("Select All", "全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        edit.addItem(ClosureMenuItem(L("Find…", "查找…"), key: "f", modifiers: .command) { [weak self] in self?.store.viewer.showFind() })
-        edit.addItem(ClosureMenuItem(L("Find Next", "查找下一个"), key: "g", modifiers: .command) { [weak self] in self?.store.viewer.stepFind(1) })
-        edit.addItem(ClosureMenuItem(L("Find Previous", "查找上一个"), key: "g", modifiers: [.command, .shift]) { [weak self] in self?.store.viewer.stepFind(-1) })
+        edit.addItem(workspaceItem(L("Find…", "查找…"), key: "f", modifiers: .command) { $0.viewer.showFind() })
+        edit.addItem(workspaceItem(L("Find Next", "查找下一个"), key: "g", modifiers: .command) { $0.viewer.stepFind(1) })
+        edit.addItem(workspaceItem(L("Find Previous", "查找上一个"), key: "g", modifiers: [.command, .shift]) { $0.viewer.stepFind(-1) })
         add(edit, title: L("Edit", "编辑"), to: main)
 
         add(menu(for: .view, commands), title: AppCommand.Group.view.title, to: main)
         let navigate = menu(for: .navigate, commands)
         // F7 needs Fn on most Mac keyboards, so the IDE's "Next/Previous Change" chord works too.
         for (title, key, delta) in [("Next Change", "\u{F701}", 1), ("Previous Change", "\u{F700}", -1)] {
-            let item = ClosureMenuItem(title, key: key, modifiers: [.control, .option, .shift]) { [weak self] in self?.store.viewer.stepDifference(delta) }
+            let item = workspaceItem(title, key: key, modifiers: [.control, .option, .shift]) { $0.viewer.stepDifference(delta) }
             item.isHidden = true
             item.allowsKeyEquivalentWhenHidden = true
             navigate.addItem(item)
@@ -883,7 +954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowMenu.addItem(ClosureMenuItem(L("Main Window", "主窗口")) { [weak self] in self?.showMainWindow() })
         windowMenu.addItem(.separator())
         // ⌘W closes what is in front in the window: a terminal, the file on screen, and the window when nothing is left.
-        windowMenu.addItem(ClosureMenuItem(L("Close", "关闭"), key: "w", modifiers: .command) { [weak self] in
+        windowMenu.addItem(workspaceItem(L("Close", "关闭"), key: "w", modifiers: .command) { [weak self] _ in
             self?.closeFront(in: NSApp.keyWindow)
         })
         // Its keys stay with a command the user gave them to (#74).
@@ -945,20 +1016,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let title = command.shortcutLabel.map { "\(shown)    \($0)" } ?? shown
             // The command of the window in front, whichever window that is when it runs.
             let id = command.id
-            let item = ClosureMenuItem(title, key: key, modifiers: modifiers) { [weak self] in self?.command(id)?.action() }
-            if command.isEnabled != nil {
-                item.enabledWhen = { [weak self] in self?.store.offers(id) == true && self?.command(id)?.isEnabled?() ?? false }
-            } else {
-                item.enabledWhen = { [weak self] in self?.store.offers(id) == true }
+            let conditional = command.isEnabled != nil
+            let item = workspaceItem(title, key: key, modifiers: modifiers, enabled: { store in
+                store.offers(id) && (!conditional || store.commands.first { $0.id == id }?.isEnabled?() == true)
+            }) { store in
+                store.commands.first { $0.id == id }?.action()
             }
             target.addItem(item)
         }
         return menu
-    }
-
-    /// The window in front's command `id`.
-    private func command(_ id: String) -> AppCommand? {
-        store.commands.first { $0.id == id }
     }
 }
 
@@ -979,15 +1045,17 @@ extension AppDelegate: NSMenuItemValidation {
             return MainActor.assumeIsolated { AppEnvironment.updater?.canCheckForUpdates ?? false }
         }
         if item.action == #selector(redoTyping(_:)) {
-            if store.terminals.focusedID != nil { return false }
             if let manager = textUndoManager { return manager.canRedo }
+            if let layout = layoutEditingStore { return layout.layoutFlow.editor?.canRedo ?? false }
+            if store.terminals.focusedID != nil { return false }
             return editingCanvas?.canRedoTyping ?? false
         }
         guard item.action == #selector(undoTypingOrEdit(_:)) else { return true }
         item.title = L("Undo", "撤销")
+        if let manager = textUndoManager { return manager.canUndo }
+        if let layout = layoutEditingStore { return layout.layoutFlow.editor?.canUndo ?? false }
         // ⌘Z typed into a terminal is the terminal's, and not a request to change files.
         if store.terminals.focusedID != nil { return false }
-        if let manager = textUndoManager { return manager.canUndo }
         if let canvas = editingCanvas, canvas.canUndoTyping, !store.undoesOverwriting { return true }
         guard store.canUndoEdit, !store.comparesTexts || store.undoesOverwriting else { return false }
         item.title = store.isComparisonWindow ? L("Undo Replacing Files", "撤销覆盖") : L("Undo Rollback / Delete", "撤销回滚 / 删除")

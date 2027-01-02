@@ -4734,9 +4734,27 @@ private final class ForwardingDocumentView: NSView {
     }
 }
 
+/// Where the diff was being read before a layout change: the content row at the middle of the viewport, how far into
+/// that row it was, or that the view was resting at its top or its end. Restoring it after the viewport, wrapping or
+/// folding changed keeps the same lines under the eye while panels move.
+struct ViewerReadingAnchor: Equatable, Sendable {
+    enum Edge: String, Sendable {
+        case top, bottom, center
+    }
+
+    var row: Int
+    /// How far down the row's visual span the viewport's middle sat, from 0 to 1.
+    var fraction: Double
+    var edge: Edge
+}
+
 /// Hosts the canvas and supplies native scrolling (momentum, rubber-banding, scrollers).
 final class CodeScrollContainer: NSView {
     let canvas = CodeCanvasView()
+    /// When set, every layout pass puts the view back at this reading position and it is kept, so a step in a layout
+    /// change, a window squeeze or a wrapping change cannot let the reading drift; the store clears it when the round
+    /// is over.
+    var pendingReadingAnchor: ViewerReadingAnchor?
     /// The third pane of a file in conflict (#178), the incoming version: a canvas right of `canvas`, under the same scroll
     /// view. Nil for anything else.
     private(set) var incoming: CodeCanvasView?
@@ -4845,6 +4863,9 @@ final class CodeScrollContainer: NSView {
         placeCanvases()
         scrollView.frame = bounds
         updateDocumentSize()
+        if bounds.height > 1, let anchor = pendingReadingAnchor {
+            applyReadingAnchor(anchor)
+        }
         placeOverscrollBar()
         if bounds.height > 1, !laidOutActions.isEmpty {
             let actions = laidOutActions
@@ -5086,6 +5107,57 @@ final class CodeScrollContainer: NSView {
         let lh = canvas.codeFont.lineHeight
         let y = canvas.scrollY(forRow: row) - scrollY
         return y >= CGFloat(above) * lh && y <= bounds.height - CGFloat(below) * lh
+    }
+
+    // MARK: Remembering where the diff is being read
+
+    /// The content row at the middle of the viewport (or the edge the view rests at). Taken before a layout change
+    /// and put back with `applyReadingAnchor` after the new frame has been laid out.
+    func captureReadingAnchor() -> ViewerReadingAnchor? {
+        guard bounds.height > 1, canvas.rowCount > 0 else { return nil }
+        let maxY = maxScrollY
+        guard maxY > 1 else { return ViewerReadingAnchor(row: 0, fraction: 0, edge: .top) }
+        let origin = scrollView.contentView.bounds.origin
+        if origin.y <= 1 { return ViewerReadingAnchor(row: 0, fraction: 0, edge: .top) }
+        if maxY - origin.y <= 1 { return ViewerReadingAnchor(row: canvas.rowCount, fraction: 1, edge: .bottom) }
+        let center = origin.y + bounds.height / 2
+        let row = min(max(0, canvas.row(atScrollY: center)), canvas.rowCount - 1)
+        let start = canvas.scrollY(forRow: row)
+        let end: CGFloat
+        if row + 1 < canvas.rowCount {
+            end = canvas.scrollY(forRow: row + 1)
+        } else {
+            end = start + canvas.codeFont.lineHeight
+        }
+        let span = end - start
+        let fraction = span > 0.5 ? Double(min(max((center - start) / span, 0), 1)) : 0
+        return ViewerReadingAnchor(row: row, fraction: fraction, edge: .center)
+    }
+
+    /// Puts the viewport back on the anchored content row (or its resting edge) in the geometry that is laid out now.
+    func applyReadingAnchor(_ anchor: ViewerReadingAnchor) {
+        guard bounds.height > 1 else { return }
+        let x = min(max(0, scrollView.contentView.bounds.origin.x), maxScrollX)
+        switch anchor.edge {
+        case .top:
+            setOrigin(CGPoint(x: x, y: 0))
+        case .bottom:
+            setOrigin(CGPoint(x: x, y: maxScrollY))
+        case .center:
+            let count = canvas.rowCount
+            guard count > 0 else { return setOrigin(CGPoint(x: x, y: 0)) }
+            let row = min(max(0, anchor.row), count - 1)
+            let start = canvas.scrollY(forRow: row)
+            let end: CGFloat
+            if row + 1 < count {
+                end = canvas.scrollY(forRow: row + 1)
+            } else {
+                end = start + canvas.codeFont.lineHeight
+            }
+            let middle = start + CGFloat(min(max(anchor.fraction, 0), 1)) * max(0, end - start)
+            let y = min(max(0, middle - bounds.height / 2), maxScrollY)
+            setOrigin(CGPoint(x: x, y: y))
+        }
     }
 
     // MARK: Holding past an end
