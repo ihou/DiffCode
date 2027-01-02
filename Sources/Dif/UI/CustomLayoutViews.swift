@@ -34,6 +34,7 @@ final class LayoutHitView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { store?.isEditingLayout == true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let store else { return nil }

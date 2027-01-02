@@ -457,6 +457,103 @@ final class CustomLayoutStoreTests: XCTestCase {
         XCTAssertEqual(restored, before)
     }
 
+    func testOnlyTheEditorLocksAMovableWindow() throws {
+        _ = NSApplication.shared
+        let (library, added) = makeLibrary([layout("Review")])
+        let store = makeStore(ownDefaults(), library: library, select: added[0].id)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        store.window = window
+        defer { store.window = nil; window.close(); store.closeDown() }
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(store.startEditingCustomLayout())
+        XCTAssertFalse(window.isMovable)
+        store.cancelLayoutEdit()
+        XCTAssertTrue(window.isMovable)
+
+        let toolbar = NSToolbar(identifier: "LayoutEditorRestoreTest")
+        window.toolbar = toolbar
+        XCTAssertTrue(toolbar.isVisible)
+        XCTAssertTrue(store.startNewCustomLayout())
+        XCTAssertFalse(window.isMovable)
+        XCTAssertFalse(toolbar.isVisible)
+        XCTAssertTrue(store.finishLayoutEdit())
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(toolbar.isVisible)
+        XCTAssertTrue(store.startEditingCustomLayout())
+        store.discardLayoutTransients()
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(toolbar.isVisible)
+
+        toolbar.isVisible = false
+        window.isMovable = false
+        XCTAssertTrue(store.startEditingCustomLayout())
+        store.cancelLayoutEdit()
+        XCTAssertFalse(window.isMovable)
+        XCTAssertFalse(toolbar.isVisible)
+    }
+
+    func testEditorWindowRoutesDragsFromTheTitleBarAndPanelBody() throws {
+        _ = NSApplication.shared
+        let (library, added) = makeLibrary([layout("Review")])
+        let store = makeStore(ownDefaults(), library: library, select: added[0].id)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        if !AppDelegate.toolbarTakesClicks(on: ProcessInfo.processInfo.operatingSystemVersion) {
+            window.toolbar = NSToolbar(identifier: "LayoutEditorTest")
+            window.toolbarStyle = .unifiedCompact
+        }
+        store.window = window
+        defer { store.window = nil; window.close(); store.closeDown() }
+        let content = try XCTUnwrap(window.contentView)
+        let overlay = LayoutHitView(frame: content.bounds)
+        overlay.store = store
+        content.addSubview(overlay)
+        window.alphaValue = 0
+        window.orderBack(nil)
+        let frameView = try XCTUnwrap(content.superview)
+        let frame = window.frame
+        let toolbar = window.toolbar
+        XCTAssertTrue(store.startEditingCustomLayout())
+        window.displayIfNeeded()
+
+        func send(_ type: NSEvent.EventType, _ point: NSPoint) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+            window.sendEvent(event)
+        }
+
+        // Start at the window frame, not the content view: the empty system toolbar sits above the latter.
+        let sidebar = try XCTUnwrap(store.currentLayoutSolution()?.rect(.sidebar))
+        for y in [CGFloat(16), sidebar.midY] {
+            let start = overlay.convert(CGPoint(x: sidebar.midX, y: y), to: nil)
+            let target = frameView.hitTest(frameView.convert(start, from: nil))
+            guard target === overlay else {
+                XCTFail("Expected the editor at y=\(y), got \(String(describing: target))")
+                continue
+            }
+            let end = NSPoint(x: start.x, y: start.y - 70)
+            try send(.leftMouseDown, start)
+            try send(.leftMouseDragged, end)
+            XCTAssertEqual(store.layoutFlow.drag?.region, .sidebar)
+            XCTAssertEqual(store.layoutFlow.drag?.lifted, true)
+            if y == 16 { store.cancelLayoutGesture() }
+            try send(.leftMouseUp, end)
+            XCTAssertNil(store.layoutFlow.drag)
+            XCTAssertEqual(window.frame, frame)
+        }
+        store.cancelLayoutEdit()
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(window.toolbar === toolbar)
+        if let toolbar { XCTAssertTrue(toolbar.isVisible) }
+        XCTAssertEqual(window.frame, frame)
+    }
+
     // MARK: Pointer hit tests
 
     /// Without the editor the overlay takes no click and lifts no panel. In the editor every visible panel takes the

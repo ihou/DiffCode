@@ -64,6 +64,8 @@ final class LayoutFlowModel {
     @ObservationIgnored var deletionTimer: DispatchWorkItem?
     @ObservationIgnored var deletionStarted = Date()
     @ObservationIgnored var deletionRemaining: TimeInterval = 8
+    @ObservationIgnored weak var lockedWindow: NSWindow?
+    @ObservationIgnored weak var hiddenToolbar: NSToolbar?
 
     var isEditing: Bool { editor != nil }
     var hasDeletedNotice: Bool { !deleted.isEmpty }
@@ -74,6 +76,27 @@ extension AppStore {
 
     var activeCustomLayout: WindowLayout.CustomLayout? { settings.layoutLibrary.activeLayout }
     var isEditingLayout: Bool { layoutFlow.editor != nil }
+
+    /// Keep the window still and let the editor receive drags through the empty title-bar toolbar.
+    /// With project tabs the panels start below it. Restore only what we changed on entry.
+    private func setLayoutEditor(_ session: WindowLayout.LayoutEditSession?) {
+        if session != nil {
+            if let window, window.isMovable {
+                window.isMovable = false
+                layoutFlow.lockedWindow = window
+            }
+            if tabsHeight == 0, let toolbar = window?.toolbar, toolbar.isVisible {
+                layoutFlow.hiddenToolbar = toolbar
+                toolbar.isVisible = false
+            }
+        } else {
+            layoutFlow.hiddenToolbar?.isVisible = true
+            layoutFlow.hiddenToolbar = nil
+            layoutFlow.lockedWindow?.isMovable = true
+            layoutFlow.lockedWindow = nil
+        }
+        layoutFlow.editor = session
+    }
 
     /// A custom layout's tree as the window draws it: a folded graph takes only its header, while the saved tree keeps
     /// its unfolded height for when it opens again.
@@ -380,7 +403,7 @@ extension AppStore {
         layoutFlow.toolbarFrame = .zero
         layoutFlow.editNotice = nil
         layoutFlow.editHover = nil
-        layoutFlow.editor = session
+        setLayoutEditor(session)
         return true
     }
 
@@ -404,7 +427,7 @@ extension AppStore {
         layoutFlow.editHover = nil
         // The window's switches should match the saved layout when editing begins; it never re-lays out on entry.
         applyLayoutHidden(active.hidden)
-        layoutFlow.editor = session
+        setLayoutEditor(session)
         return true
     }
 
@@ -444,7 +467,7 @@ extension AppStore {
         settings.graphFolded = draft.graphFolded
         syncVisibilityFields(hidden: draft.hidden)
         settings.save()
-        layoutFlow.editor = nil
+        setLayoutEditor(nil)
         layoutFlow.drag = nil
         layoutFlow.editHover = nil
         layoutFlow.editNotice = nil
@@ -475,7 +498,7 @@ extension AppStore {
         armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
         let style = savedActiveLayoutStyle()
         let restore = { [self] in
-            layoutFlow.editor = nil
+            setLayoutEditor(nil)
             layoutFlow.drag = nil
             layoutFlow.editHover = nil
             layoutFlow.editNotice = nil
@@ -1034,7 +1057,7 @@ extension AppStore {
             library.update(updated)
             settings.layoutLibrary = library
         }
-        layoutFlow.editor = nil
+        setLayoutEditor(nil)
         layoutFlow.drag = nil
         layoutFlow.dividerDrag = nil
         layoutFlow.editHover = nil
