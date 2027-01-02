@@ -38,7 +38,7 @@ enum CommitGraph {
     /// A lane holds the hash of the commit it is waiting for. A commit takes the lane that waits for it
     /// (or a free one when nothing does: a branch tip), hands that lane on to its first parent, and opens
     /// lanes for any further parents. Lanes that waited for the same commit merge into its dot: branches off
-    /// one commit each keep a lane down to it, whatever rows lie between, as in git's own graph.
+    /// one commit each keep a lane down to it, whatever rows lie between.
     /// Lanes are never compacted, so a line that passes a row stays in its column.
     /// The commits `keep` picks out of `commits` (listed children before parents), each with its parents replaced by
     /// its nearest picked ancestors, so the graph of what a search finds still joins up (#78). Git does not do this

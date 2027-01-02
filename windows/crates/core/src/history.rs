@@ -569,7 +569,8 @@ pub fn graph_matches(commit: &Commit, text: &str, needle: &str, author: Option<&
 ///
 /// A lane holds the hash of the commit it is waiting for. A commit takes the lane that waits for it
 /// (or a free one when nothing does: a branch tip), hands that lane on to its first parent, and opens
-/// lanes for any further parents. Lanes that waited for the same commit merge into its dot.
+/// lanes for any further parents. Lanes that waited for the same commit merge into its dot: branches off
+/// one commit each keep a lane down to it, whatever rows lie between.
 /// Lanes are never compacted, so a line that passes a row stays in its column.
 pub fn graph_layout(commits: Vec<Commit>) -> Vec<GraphRow> {
     let mut lanes: Vec<Option<String>> = Vec::new();
@@ -615,35 +616,17 @@ pub fn graph_layout(commits: Vec<Commit>) -> Vec<GraphRow> {
         }
 
         if let Some(first) = commit.parents.first() {
-            if let Some(existing) = lanes.iter().position(|l| l.as_ref() == Some(first)) {
-                // Another child already leads to this parent: join that line rather than drawing a second one.
-                // The bend keeps this branch's colour until it meets the other line, so it reads as this branch.
-                segments.push(GraphSegment { span: Span::OutOfNode, from: column as u16, to: existing as u16, color });
-            } else {
-                lanes[column] = Some(first.clone());
-                colors[column] = color;
-                segments.push(GraphSegment { span: Span::OutOfNode, from: column as u16, to: column as u16, color });
-            }
+            // Another lane may wait for this parent already: this one keeps its own all the same, so the line meets the
+            // parent's dot where the branch forks, not beside whichever of its children was listed first.
+            lanes[column] = Some(first.clone());
+            colors[column] = color;
+            segments.push(GraphSegment { span: Span::OutOfNode, from: column as u16, to: column as u16, color });
             for parent in commit.parents.iter().skip(1) {
-                if let Some(existing) = lanes.iter().position(|l| l.as_ref() == Some(parent)) {
-                    segments.push(GraphSegment {
-                        span: Span::OutOfNode,
-                        from: column as u16,
-                        to: existing as u16,
-                        color: colors[existing],
-                    });
-                } else {
-                    let lane = free_lane(&mut lanes, &mut colors);
-                    lanes[lane] = Some(parent.clone());
-                    colors[lane] = next_color;
-                    next_color += 1;
-                    segments.push(GraphSegment {
-                        span: Span::OutOfNode,
-                        from: column as u16,
-                        to: lane as u16,
-                        color: colors[lane],
-                    });
-                }
+                let lane = free_lane(&mut lanes, &mut colors);
+                lanes[lane] = Some(parent.clone());
+                colors[lane] = next_color;
+                next_color += 1;
+                segments.push(GraphSegment { span: Span::OutOfNode, from: column as u16, to: lane as u16, color: colors[lane] });
             }
         }
 
@@ -992,9 +975,35 @@ mod tests {
         assert_eq!(rows[1].column, 0);
         assert_eq!(rows[2].column, 1);
         assert_eq!(rows[3].column, 0);
-        // B's line joins A's lane on the way to R.
-        assert!(rows[2].segments.iter().any(|s| s.span == Span::OutOfNode && s.from == 1 && s.to == 0));
+        // B's line keeps its lane down to R, where both end.
+        assert!(rows[2].segments.iter().any(|s| s.span == Span::OutOfNode && s.from == 1 && s.to == 1));
+        let ends: Vec<u16> = rows[3].segments.iter().filter(|s| s.span == Span::IntoNode).map(|s| s.from).collect();
+        assert_eq!(ends, [0, 1]);
         assert_eq!(rows[0].width, 2);
+    }
+
+    /// The same commits as in the Mac's test: t and b fork from main, o from older.
+    #[test]
+    fn a_branch_keeps_its_lane_down_to_the_commit_it_forks_from() {
+        let rows = graph_layout(vec![
+            c("t", &["main"]),
+            c("b2", &["b1"]),
+            c("b1", &["main"]),
+            c("o2", &["o1"]),
+            c("o1", &["older"]),
+            c("main", &["older"]),
+            c("older", &[]),
+        ]);
+        assert_eq!(rows.iter().map(|r| r.column).collect::<Vec<_>>(), [0, 1, 1, 2, 2, 0, 0]);
+        // Lane 0 waits for main already when b1 is listed: bending into it there would draw b as forking above o2.
+        let b = rows[1].color;
+        assert!(rows[2].segments.iter().any(|s| s.span == Span::OutOfNode && s.from == 1 && s.to == 1 && s.color == b));
+        for row in &rows[3..5] {
+            assert!(row.segments.iter().any(|s| s.span == Span::Through && s.from == 1 && s.color == b));
+        }
+        let ends = |row: &GraphRow| row.segments.iter().filter(|s| s.span == Span::IntoNode).map(|s| s.from).collect::<Vec<_>>();
+        assert_eq!(ends(&rows[5]), [0, 1]);
+        assert_eq!(ends(&rows[6]), [0, 2]);
     }
 
     #[test]
