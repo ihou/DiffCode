@@ -696,6 +696,39 @@ final class DockedGraphTests: XCTestCase {
         try await waitUntil("the changed file") { store.viewer.request?.path == "notes.md" }
     }
 
+    /// Pressed again in the graph, its shortcut folds it. In the horizontal plan, where it cannot fold (#233), it goes
+    /// back to the list: otherwise the graph would be found folded in the next layout.
+    @MainActor func testTheGraphsShortcutFoldsItOnlyWhereItCanFold() async throws {
+        let shop = try await project("shop")
+        store.select(shop)
+        try await waitUntil("the first look") { shop.hasLoaded }
+        // The keyboard is in the graph, in a window never shown.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let graph = KeyCatcher.CatcherView()
+        graph.identifier = NSUserInterfaceItemIdentifier(KeyboardListName.graph)
+        window.contentView?.addSubview(graph)
+        let former = store.window
+        store.window = window
+        defer { store.window = former }
+        store.toggleGraph()
+        window.makeFirstResponder(graph)
+        XCTAssertEqual(store.keyboardRegion, .graph)
+
+        store.settings.layout = .horizontal
+        let asked = KeyCatcher.pending.token
+        store.toggleGitGraph()
+        XCTAssertFalse(store.settings.graphFolded)
+        XCTAssertNotEqual(KeyCatcher.pending.token, asked, "the keyboard goes to the list")
+        XCTAssertEqual(keyboard, .commits, "the list, whichever it shows")
+
+        store.settings.layout = .standard
+        XCTAssertTrue(store.graphIsOpen)
+        XCTAssertEqual(store.keyboardRegion, .graph)
+        store.toggleGitGraph()
+        XCTAssertTrue(store.graphFolded)
+    }
+
     /// In the horizontal plan (#233) the graph is a column between the sidebar and Changes; it does not fold to a row,
     /// keeps its commits through a frozen fold setting, and stays narrow but usable at its least width.
     @MainActor func testHorizontalPlanKeepsTheGraphInItsColumnWithoutFolding() async throws {

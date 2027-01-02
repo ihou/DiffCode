@@ -1,9 +1,10 @@
 //! Where each part of the window goes (#43): the sidebar, the list (Changes or Log), the viewer, the terminals, and the
 //! Git graph once it is docked (#165).
 //!
-//! A window is laid out by one of six plans, each a small tree of splits side by side or one above another, with a
+//! A window is laid out by one of seven plans, each a small tree of splits side by side or one above another, with a
 //! part of the window at every leaf. Any part may be hidden: it leaves the tree, and a split left with one child gives
-//! it all its room. One function places the parts that show, and the lines between them that resize them.
+//! it all its room. One function places the parts that show, and the lines between them that resize them. The
+//! horizontal plan (#233) is a single row whose columns remember their own widths and share a squeeze between them.
 //!
 //! The Mac app does the same in `WindowLayout.swift`, checked against the same `Tests/Layout/cases.txt`.
 
@@ -78,10 +79,17 @@ pub enum SizeKey {
     ColumnWidth,
     /// The docked Git graph (#165). Less than its header folds it to that.
     GraphHeight,
+    /// The columns of the horizontal plan (#233). Kept apart from the other plans' lengths, so dragging a line there
+    /// never changes another plan, and no column has a fixed upper limit there.
+    HorizontalSidebarWidth,
+    /// The Git graph as a column, left of Changes, in the horizontal plan (#233).
+    GraphWidth,
+    HorizontalListWidth,
+    HorizontalTerminalWidth,
 }
 
 impl SizeKey {
-    pub const ALL: [SizeKey; 8] = [
+    pub const ALL: [SizeKey; 12] = [
         SizeKey::SidebarWidth,
         SizeKey::ListWidth,
         SizeKey::ListHeight,
@@ -90,7 +98,15 @@ impl SizeKey {
         SizeKey::SidebarHeight,
         SizeKey::ColumnWidth,
         SizeKey::GraphHeight,
+        SizeKey::HorizontalSidebarWidth,
+        SizeKey::GraphWidth,
+        SizeKey::HorizontalListWidth,
+        SizeKey::HorizontalTerminalWidth,
     ];
+
+    /// What a drag in the horizontal plan may change, from the sidebar across to the terminals.
+    pub const HORIZONTAL: [SizeKey; 4] =
+        [SizeKey::HorizontalSidebarWidth, SizeKey::GraphWidth, SizeKey::HorizontalListWidth, SizeKey::HorizontalTerminalWidth];
 
     /// Its name in the settings, and in the cases.
     pub fn name(self) -> &'static str {
@@ -103,6 +119,10 @@ impl SizeKey {
             SizeKey::SidebarHeight => "sidebarHeight",
             SizeKey::ColumnWidth => "columnWidth",
             SizeKey::GraphHeight => "graphHeight",
+            SizeKey::HorizontalSidebarWidth => "horizontalSidebarWidth",
+            SizeKey::GraphWidth => "graphWidth",
+            SizeKey::HorizontalListWidth => "horizontalListWidth",
+            SizeKey::HorizontalTerminalWidth => "horizontalTerminalWidth",
         }
     }
 
@@ -116,7 +136,9 @@ impl SizeKey {
             SizeKey::SidebarWidth => (200.0, 480.0),
             SizeKey::ListWidth | SizeKey::ColumnWidth => (236.0, 620.0),
             SizeKey::ListHeight | SizeKey::TerminalHeight => (120.0, f32::INFINITY),
-            SizeKey::TerminalWidth => (200.0, f32::INFINITY),
+            SizeKey::TerminalWidth | SizeKey::HorizontalSidebarWidth | SizeKey::HorizontalTerminalWidth => (200.0, f32::INFINITY),
+            SizeKey::GraphWidth => (280.0, f32::INFINITY),
+            SizeKey::HorizontalListWidth => (236.0, f32::INFINITY),
             SizeKey::SidebarHeight => (140.0, f32::INFINITY),
             SizeKey::GraphHeight => (0.0, f32::INFINITY),
         }
@@ -133,13 +155,14 @@ impl SizeKey {
 
     pub fn default_value(self) -> f32 {
         match self {
-            SizeKey::SidebarWidth => 240.0,
-            SizeKey::ListWidth | SizeKey::ColumnWidth => 300.0,
+            SizeKey::SidebarWidth | SizeKey::HorizontalSidebarWidth => 240.0,
+            SizeKey::ListWidth | SizeKey::ColumnWidth | SizeKey::HorizontalListWidth => 300.0,
             SizeKey::ListHeight => 260.0,
             SizeKey::TerminalHeight => 280.0,
-            SizeKey::TerminalWidth => 460.0,
+            SizeKey::TerminalWidth | SizeKey::HorizontalTerminalWidth => 460.0,
             SizeKey::SidebarHeight => 320.0,
             SizeKey::GraphHeight => 300.0,
+            SizeKey::GraphWidth => 656.0,
         }
     }
 }
@@ -155,6 +178,12 @@ pub struct Sizes {
     pub sidebar_height: f32,
     pub column_width: f32,
     pub graph_height: f32,
+    /// The columns of the horizontal plan (#233). None until dragged there: the plan then takes the widths the sidebar,
+    /// the list and the terminals have in the others.
+    pub horizontal_sidebar_width: Option<f32>,
+    pub graph_width: Option<f32>,
+    pub horizontal_list_width: Option<f32>,
+    pub horizontal_terminal_width: Option<f32>,
 }
 
 impl Default for Sizes {
@@ -168,6 +197,10 @@ impl Default for Sizes {
             sidebar_height: SizeKey::SidebarHeight.default_value(),
             column_width: SizeKey::ColumnWidth.default_value(),
             graph_height: SizeKey::GraphHeight.default_value(),
+            horizontal_sidebar_width: None,
+            graph_width: None,
+            horizontal_list_width: None,
+            horizontal_terminal_width: None,
         }
     }
 }
@@ -183,6 +216,10 @@ impl Sizes {
             SizeKey::SidebarHeight => self.sidebar_height,
             SizeKey::ColumnWidth => self.column_width,
             SizeKey::GraphHeight => self.graph_height,
+            SizeKey::HorizontalSidebarWidth => self.horizontal_sidebar_width.unwrap_or(self.sidebar_width),
+            SizeKey::GraphWidth => self.graph_width.unwrap_or(SizeKey::GraphWidth.default_value()),
+            SizeKey::HorizontalListWidth => self.horizontal_list_width.unwrap_or(self.list_width),
+            SizeKey::HorizontalTerminalWidth => self.horizontal_terminal_width.unwrap_or(self.terminal_width),
         }
     }
 
@@ -196,11 +233,26 @@ impl Sizes {
             SizeKey::SidebarHeight => &mut self.sidebar_height,
             SizeKey::ColumnWidth => &mut self.column_width,
             SizeKey::GraphHeight => &mut self.graph_height,
+            SizeKey::HorizontalSidebarWidth => self.horizontal_sidebar_width.get_or_insert(self.sidebar_width),
+            SizeKey::GraphWidth => self.graph_width.get_or_insert(SizeKey::GraphWidth.default_value()),
+            SizeKey::HorizontalListWidth => self.horizontal_list_width.get_or_insert(self.list_width),
+            SizeKey::HorizontalTerminalWidth => self.horizontal_terminal_width.get_or_insert(self.terminal_width),
+        }
+    }
+
+    /// The length as it is kept in the settings: None while it follows another.
+    pub fn kept(&self, key: SizeKey) -> Option<f32> {
+        match key {
+            SizeKey::HorizontalSidebarWidth => self.horizontal_sidebar_width,
+            SizeKey::GraphWidth => self.graph_width,
+            SizeKey::HorizontalListWidth => self.horizontal_list_width,
+            SizeKey::HorizontalTerminalWidth => self.horizontal_terminal_width,
+            key => Some(self.get(key)),
         }
     }
 }
 
-/// One of the six ways the window is laid out, picked from little floor plans.
+/// One of the seven ways the window is laid out, picked from little floor plans.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Preset {
     /// The sidebar, the list, and the viewer with the terminals under it: the layout before there was a choice.
@@ -216,11 +268,20 @@ pub enum Preset {
     ListTop,
     /// The sidebar over the list in one column, for small screens.
     Compact,
+    /// The sidebar, the Git graph, the list, the viewer and the terminals in one row, each the full height (#233).
+    Horizontal,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 6] =
-        [Preset::Standard, Preset::TerminalBottom, Preset::TerminalRight, Preset::ListRight, Preset::ListTop, Preset::Compact];
+    pub const ALL: [Preset; 7] = [
+        Preset::Standard,
+        Preset::TerminalBottom,
+        Preset::TerminalRight,
+        Preset::ListRight,
+        Preset::ListTop,
+        Preset::Compact,
+        Preset::Horizontal,
+    ];
 
     /// Its name in the settings, and in the cases.
     pub fn key(self) -> &'static str {
@@ -231,6 +292,7 @@ impl Preset {
             Preset::ListRight => "listRight",
             Preset::ListTop => "listTop",
             Preset::Compact => "compact",
+            Preset::Horizontal => "horizontal",
         }
     }
 
@@ -248,6 +310,7 @@ impl Preset {
             Preset::ListRight => l("Changes Right", "变更在右"),
             Preset::ListTop => l("Changes on Top", "变更在上"),
             Preset::Compact => l("Compact", "紧凑"),
+            Preset::Horizontal => l("Single Row", "横排"),
         }
     }
 
@@ -258,7 +321,7 @@ impl Preset {
 
     /// The terminals stand in a column, narrow and tall: side by side they would be too narrow, so they stack.
     pub fn terminal_column(self) -> bool {
-        self == Preset::TerminalRight
+        matches!(self, Preset::TerminalRight | Preset::Horizontal)
     }
 
     fn plan(self) -> Node {
@@ -308,6 +371,11 @@ impl Preset {
                     ),
                     under_graph(vec![viewer_over_terminal()]),
                 ],
+            ),
+            // Laid out by `place_horizontal` (#233), which also lets a line push its neighbours in turn.
+            Preset::Horizontal => Split(
+                Axis::Row,
+                HORIZONTAL_ORDER.into_iter().map(|region| (Leaf(region), horizontal_key(region).map_or(Flex, Length))).collect(),
             ),
         }
     }
@@ -394,8 +462,154 @@ pub const VIEWER_HEADER: f32 = 39.0;
 /// `header` is how tall the viewer's header is, with the line under it: the least the viewer is given.
 pub fn solve(preset: Preset, shown: &[Region], bounds: Rect, sizes: &Sizes, header: f32) -> Solution {
     let mut solution = Solution { bounds, ..Solution::default() };
-    place(&preset.plan(), bounds, shown, sizes, header, &mut solution);
+    if preset == Preset::Horizontal {
+        place_horizontal(bounds, shown, sizes, header, &mut solution);
+    } else {
+        place(&preset.plan(), bounds, shown, sizes, header, &mut solution);
+    }
     solution
+}
+
+// MARK: The horizontal plan (#233)
+
+/// The columns of the horizontal plan, left to right, before the hidden ones leave.
+const HORIZONTAL_ORDER: [Region; 5] = [Region::Sidebar, Region::Graph, Region::List, Region::Viewer, Region::Terminal];
+
+/// The length a column keeps in the horizontal plan. The viewer has none: it takes what is left.
+fn horizontal_key(region: Region) -> Option<SizeKey> {
+    match region {
+        Region::Sidebar => Some(SizeKey::HorizontalSidebarWidth),
+        Region::Graph => Some(SizeKey::GraphWidth),
+        Region::List => Some(SizeKey::HorizontalListWidth),
+        Region::Viewer => None,
+        Region::Terminal => Some(SizeKey::HorizontalTerminalWidth),
+    }
+}
+
+/// The columns that show, left to right, with their widths and their leasts.
+struct Columns {
+    regions: Vec<Region>,
+    widths: Vec<f32>,
+    minima: Vec<f32>,
+    /// The one that takes what is left: the viewer, or the rightmost one that shows when the viewer is hidden.
+    flex: usize,
+    /// The window is narrower than the leasts together: they share the room in proportion to them, and no line moves.
+    narrow: bool,
+}
+
+impl Columns {
+    /// How much the columns in `range` could still give up.
+    fn spare(&self, range: std::ops::Range<usize>) -> f32 {
+        range.map(|i| (self.widths[i] - self.minima[i]).max(0.0)).sum()
+    }
+
+    /// The column whose width the line after column `i` sets: the one on its far side from the flexible part.
+    fn owner(&self, i: usize) -> usize {
+        if i < self.flex { i } else { i + 1 }
+    }
+}
+
+fn horizontal_columns(shown: &[Region], width: f32, sizes: &Sizes, header: f32) -> Option<Columns> {
+    let regions: Vec<Region> = HORIZONTAL_ORDER.into_iter().filter(|r| shown.contains(r)).collect();
+    let last = regions.len().checked_sub(1)?;
+    let space = (width - last as f32).max(0.0);
+    let minima: Vec<f32> = regions.iter().map(|r| r.least(Axis::Row, header)).collect();
+    let flex = regions.iter().position(|r| *r == Region::Viewer).unwrap_or(last);
+    let least: f32 = minima.iter().sum();
+    let narrow = space < least;
+    let mut widths: Vec<f32> = if narrow {
+        minima.iter().map(|m| (m * space / least).floor()).collect()
+    } else {
+        // Each column above its least gives up the same share of that excess, the remainder going to the flexible one.
+        let wanted: Vec<f32> =
+            regions.iter().zip(&minima).map(|(r, m)| horizontal_key(*r).map_or(*m, |key| sizes.get(key).round().max(*m))).collect();
+        let room = space - least;
+        let over: f32 = wanted.iter().zip(&minima).enumerate().filter(|&(i, _)| i != flex).map(|(_, (w, m))| w - m).sum();
+        wanted.iter().zip(&minima).map(|(w, m)| if over <= room { *w } else { m + ((w - m) * room / over).floor() }).collect()
+    };
+    let used: f32 = widths.iter().enumerate().filter(|&(i, _)| i != flex).map(|(_, w)| w).sum();
+    widths[flex] = space - used;
+    Some(Columns { regions, widths, minima, flex, narrow })
+}
+
+fn place_horizontal(bounds: Rect, shown: &[Region], sizes: &Sizes, header: f32, out: &mut Solution) {
+    let Some(columns) = horizontal_columns(shown, bounds.w, sizes, header) else { return };
+    let count = columns.regions.len();
+    let mut at = bounds.x;
+    for i in 0..count {
+        out.rects.push((columns.regions[i], Rect::new(at, bounds.y, columns.widths[i], bounds.h)));
+        at += columns.widths[i];
+        if i + 1 == count {
+            break;
+        }
+        let owner = columns.owner(i);
+        let Some(key) = horizontal_key(columns.regions[owner]) else { unreachable!("only the flexible part has no length") };
+        let length = columns.widths[owner];
+        // A line may move until every column on the side it pushes from is down to its least.
+        let (least, most) = if columns.narrow {
+            (length, length)
+        } else {
+            (columns.minima[owner], length + if i < columns.flex { columns.spare(i + 1..count) } else { columns.spare(0..i + 1) })
+        };
+        let sign = if i < columns.flex { 1.0 } else { -1.0 };
+        out.dividers.push(Divider { key, line: Rect::new(at, bounds.y, 1.0, bounds.h), axis: Axis::Row, sign, length, least, most });
+        at += 1.0;
+    }
+}
+
+/// `base` with the widths the horizontal plan is showing, under the keys that store them. The flexible column's is left
+/// to `solve`, which works it out as the remainder.
+pub fn horizontal_snapshot(solution: &Solution, base: &Sizes) -> Sizes {
+    let mut snapshot = *base;
+    let shown: Vec<Region> = HORIZONTAL_ORDER.into_iter().filter(|r| solution.rect(*r).is_some()).collect();
+    let Some(last) = shown.last() else { return snapshot };
+    let flex = if shown.contains(&Region::Viewer) { Region::Viewer } else { *last };
+    for region in shown.into_iter().filter(|r| *r != flex) {
+        if let (Some(key), Some(rect)) = (horizontal_key(region), solution.rect(region)) {
+            *snapshot.get_mut(key) = rect.w;
+        }
+    }
+    snapshot
+}
+
+/// The keys whose widths differ between the start of a drag and its result. Keeping only these leaves columns that held a
+/// temporary squeeze (or are hidden, or are the flexible one) out of the settings.
+pub fn horizontal_changes(start: &Sizes, result: &Sizes) -> Vec<SizeKey> {
+    SizeKey::HORIZONTAL.into_iter().filter(|key| start.get(*key) != result.get(*key)).collect()
+}
+
+/// Drags the line that carries `key` in the horizontal plan by `moved` from the widths in `start`, which were taken when
+/// the drag began. It is measured from that start every time, so pulling back returns every column exactly. The column
+/// next to the line grows, and the columns on the other side give up room from the nearest outward, each down to its
+/// least; if they all reach it the line stops. None only when the window is too narrow for a line to move, or the line is
+/// not there.
+pub fn horizontal_drag(key: SizeKey, moved: f32, shown: &[Region], bounds: Rect, start: &Sizes) -> Option<Sizes> {
+    let mut columns = horizontal_columns(shown, bounds.w, start, VIEWER_HEADER).filter(|c| !c.narrow)?;
+    let count = columns.regions.len();
+    let line = (0..count - 1).find(|i| horizontal_key(columns.regions[columns.owner(*i)]) == Some(key))?;
+    let moved = moved.round();
+    // The column that grows, and those that give it the room, the nearest first.
+    let (grows, gives): (usize, Vec<usize>) =
+        if moved > 0.0 { (line, (line + 1..count).collect()) } else { (line + 1, (0..=line).rev().collect()) };
+    let spare = if moved > 0.0 { columns.spare(line + 1..count) } else { columns.spare(0..line + 1) };
+    let step = moved.abs().min(spare);
+    if step <= 0.0 {
+        return Some(*start);
+    }
+    let mut left = step;
+    for i in gives {
+        let given = left.min((columns.widths[i] - columns.minima[i]).max(0.0));
+        columns.widths[i] -= given;
+        left -= given;
+    }
+    columns.widths[grows] += step;
+    let mut result = *start;
+    for (i, region) in columns.regions.iter().enumerate().filter(|&(i, _)| i != columns.flex) {
+        if let Some(key) = horizontal_key(*region) {
+            *result.get_mut(key) = columns.widths[i];
+        }
+    }
+    Some(result)
 }
 
 fn visible(node: &Node, shown: &[Region]) -> bool {
@@ -647,5 +861,92 @@ mod tests {
         assert_eq!(covered.rect(Region::Viewer).map(|r| r.h), Some(53.0));
         assert_eq!(covered.rect(Region::Sidebar).map(|r| r.h), Some(860.0));
         assert_eq!(covered.rect(Region::List).map(|r| r.h), Some(860.0));
+    }
+
+    // The horizontal plan (#233): the same as the Mac's tests.
+
+    const WIDE: Rect = Rect { x: 0.0, y: 0.0, w: 3440.0, h: 1440.0 };
+    const ROW: [Region; 5] = HORIZONTAL_ORDER;
+
+    fn row(shown: &[Region], bounds: Rect, sizes: &Sizes) -> Solution {
+        solve(Preset::Horizontal, shown, bounds, sizes, VIEWER_HEADER)
+    }
+
+    fn widths(s: &Solution) -> Vec<f32> {
+        s.rects.iter().map(|(_, r)| r.w).collect()
+    }
+
+    /// The widths on screen after dragging the line of `key` by `moved`.
+    fn after(key: SizeKey, moved: f32, shown: &[Region], bounds: Rect, from: &Sizes) -> Vec<f32> {
+        let start = horizontal_snapshot(&row(shown, bounds, from), from);
+        widths(&row(shown, bounds, &horizontal_drag(key, moved, shown, bounds, &start).expect("a line that moves")))
+    }
+
+    #[test]
+    fn a_line_of_the_single_row_pushes_its_neighbours_in_turn() {
+        let sizes = Sizes::default();
+        assert_eq!(widths(&row(&ROW, WIDE, &sizes)), [240.0, 656.0, 300.0, 1780.0, 460.0]);
+        use SizeKey::{GraphWidth, HorizontalListWidth, HorizontalSidebarWidth, HorizontalTerminalWidth};
+        // Rightwards the column before the line grows, and the nearest after it gives first.
+        assert_eq!(after(HorizontalSidebarWidth, 100.0, &ROW, WIDE, &sizes), [340.0, 556.0, 300.0, 1780.0, 460.0]);
+        assert_eq!(after(HorizontalSidebarWidth, 400.0, &ROW, WIDE, &sizes), [640.0, 280.0, 276.0, 1780.0, 460.0]);
+        assert_eq!(after(HorizontalSidebarWidth, 500.0, &ROW, WIDE, &sizes), [740.0, 280.0, 236.0, 1720.0, 460.0]);
+        assert_eq!(after(HorizontalSidebarWidth, 9999.0, &ROW, WIDE, &sizes), [2440.0, 280.0, 236.0, 280.0, 200.0]);
+        // Leftwards the one after the line grows.
+        assert_eq!(after(GraphWidth, -100.0, &ROW, WIDE, &sizes), [240.0, 556.0, 400.0, 1780.0, 460.0]);
+        assert_eq!(after(GraphWidth, -400.0, &ROW, WIDE, &sizes), [216.0, 280.0, 700.0, 1780.0, 460.0]);
+        assert_eq!(after(HorizontalListWidth, -9999.0, &ROW, WIDE, &sizes), [200.0, 280.0, 236.0, 2260.0, 460.0]);
+        // The terminals lie after their line.
+        assert_eq!(after(HorizontalTerminalWidth, -300.0, &ROW, WIDE, &sizes), [240.0, 656.0, 300.0, 1480.0, 760.0]);
+        assert_eq!(after(HorizontalTerminalWidth, 9999.0, &ROW, WIDE, &sizes), [240.0, 656.0, 300.0, 2040.0, 200.0]);
+    }
+
+    #[test]
+    fn the_columns_cover_the_window_however_a_line_is_dragged() {
+        let bounds = Rect::new(0.0, 0.0, 1500.0, 900.0);
+        for shown in [&ROW[..], &[Region::Sidebar, Region::List, Region::Viewer], &[Region::Graph, Region::List, Region::Terminal]] {
+            let sizes = Sizes::default();
+            let laid = row(shown, bounds, &sizes);
+            let start = horizontal_snapshot(&laid, &sizes);
+            assert_eq!(row(shown, bounds, &start), laid, "a snapshot changes nothing");
+            for line in &laid.dividers {
+                for moved in [-2000.0, -333.0, -1.0, 0.0, 1.0, 57.0, 2000.0] {
+                    let dragged = horizontal_drag(line.key, moved, shown, bounds, &start).unwrap();
+                    let s = row(shown, bounds, &dragged);
+                    assert_eq!(widths(&s).iter().sum::<f32>() + s.dividers.len() as f32, bounds.w, "{shown:?} {} {moved}", line.key.name());
+                    // The line is where the pointer took it, as far as it goes.
+                    let now = s.dividers.iter().find(|d| d.key == line.key).unwrap();
+                    let length = (line.length + line.sign * moved).clamp(line.least, line.most);
+                    assert_eq!(now.length, length, "{shown:?} {} {moved}", line.key.name());
+                    for (region, r) in &s.rects {
+                        assert!(r.w >= region.least(Axis::Row, VIEWER_HEADER), "{region:?} {}", r.w);
+                    }
+                }
+                assert_eq!(horizontal_drag(line.key, 0.0, shown, bounds, &start), Some(start), "pulled back, it is as it was");
+            }
+        }
+    }
+
+    #[test]
+    fn no_line_moves_in_a_window_too_narrow_for_the_row() {
+        let bounds = Rect::new(0.0, 0.0, 880.0, 520.0);
+        let sizes = Sizes::default();
+        assert_eq!(horizontal_drag(SizeKey::GraphWidth, 50.0, &ROW, bounds, &sizes), None);
+        // Nor one that is not there.
+        assert_eq!(horizontal_drag(SizeKey::GraphWidth, 50.0, &[Region::List, Region::Viewer], WIDE, &sizes), None);
+        assert_eq!(horizontal_drag(SizeKey::GraphHeight, 50.0, &ROW, WIDE, &sizes), None);
+    }
+
+    /// In a window that squeezes the columns, only those the drag changed are to be kept.
+    #[test]
+    fn a_squeeze_is_not_taken_for_a_wish() {
+        let bounds = Rect::new(0.0, 0.0, 1500.0, 900.0);
+        let sizes = Sizes::default();
+        let laid = row(&ROW, bounds, &sizes);
+        assert!(widths(&laid)[0] < 240.0, "squeezed: {:?}", widths(&laid));
+        let start = horizontal_snapshot(&laid, &sizes);
+        let result = horizontal_drag(SizeKey::GraphWidth, 20.0, &ROW, bounds, &start).unwrap();
+        assert_eq!(horizontal_changes(&start, &result), [SizeKey::GraphWidth, SizeKey::HorizontalListWidth]);
+        assert_eq!(horizontal_changes(&start, &start), []);
     }
 }

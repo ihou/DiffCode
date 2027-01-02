@@ -1248,7 +1248,9 @@ impl Settings {
         put("filtersByPattern", self.filters_by_pattern.to_string());
         put("layout", self.layout.key().to_string());
         for key in SizeKey::ALL {
-            put(key.name(), self.sizes.get(key).to_string());
+            if let Some(length) = self.sizes.kept(key) {
+                put(key.name(), length.to_string());
+            }
         }
         put("sidebarVisible", self.sidebar_visible.to_string());
         put("listVisible", self.list_visible.to_string());
@@ -1869,6 +1871,34 @@ mod tests {
         assert_eq!(back.sizes.terminal_width, 520.0);
         assert_eq!(back.sizes.sidebar_width, SizeKey::SidebarWidth.range().1);
         assert_eq!(back.sizes.list_width, SizeKey::ListWidth.default_value());
+    }
+
+    /// The single row's columns are as wide as the same parts elsewhere until they are dragged there (#233), and never
+    /// the other way round.
+    #[test]
+    fn the_single_rows_widths_are_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.ini");
+        let mut s = Settings::load(&file);
+        s.layout = Preset::Horizontal;
+        s.sizes.sidebar_width = 260.0;
+        s.sizes.list_width = 340.0;
+        s.sizes.terminal_width = 500.0;
+        s.save();
+        let mut back = Settings::load(&file);
+        assert_eq!(back.layout, Preset::Horizontal);
+        let widths = |s: &Settings| SizeKey::HORIZONTAL.map(|key| s.sizes.get(key));
+        assert_eq!(widths(&back), [260.0, 656.0, 340.0, 500.0]);
+        *back.sizes.get_mut(SizeKey::SidebarWidth) = 280.0;
+        assert_eq!(widths(&back)[0], 280.0, "it still follows");
+        *back.sizes.get_mut(SizeKey::HorizontalSidebarWidth) = 900.0;
+        *back.sizes.get_mut(SizeKey::GraphWidth) = 700.0;
+        back.save();
+        let back = Settings::load(&file);
+        assert_eq!(widths(&back), [900.0, 700.0, 340.0, 500.0]);
+        assert_eq!((back.sizes.sidebar_width, back.sizes.list_width), (280.0, 340.0));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("horizontalListWidth") && !text.contains("horizontalTerminalWidth"), "{text}");
     }
 
     /// Edited by hand and saved by Notepad as UTF-8 with a byte order mark.

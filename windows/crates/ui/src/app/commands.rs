@@ -311,6 +311,7 @@ pub fn default_commands(app: &App) -> Vec<Command> {
         Command::new("view.layout.listRight", layout_title(Preset::ListRight), Icon::Window, View, |a| a.set_layout(Preset::ListRight)),
         Command::new("view.layout.listTop", layout_title(Preset::ListTop), Icon::Window, View, |a| a.set_layout(Preset::ListTop)),
         Command::new("view.layout.compact", layout_title(Preset::Compact), Icon::Window, View, |a| a.set_layout(Preset::Compact)),
+        Command::new("view.layout.horizontal", layout_title(Preset::Horizontal), Icon::Window, View, |a| a.set_layout(Preset::Horizontal)),
         Command::new("view.unified", l("Toggle Side-by-Side / Unified", "切换 并排 / 合并 视图"), Icon::SplitHorizontal, View, |a| a.toggle_unified())
             .key(Char('v'), CTRL_ALT)
             .sep(),

@@ -999,7 +999,8 @@ extension AppStore {
     }
 
     /// ⌥⌘B: opens the current project's Git graph under its branch in the sidebar, or closes it. The docked one (#165) it
-    /// brings the keyboard to, unfolded, and pressed again there folds.
+    /// brings the keyboard to, unfolded, and pressed again there folds. Where it cannot fold, as in the single row
+    /// (#233), the keyboard goes back to the list.
     func toggleGitGraph() {
         if popup == .gitGraph {
             dismissPopup()
@@ -1007,7 +1008,8 @@ extension AppStore {
         }
         guard let project = currentProject else { return }
         if graphDocked {
-            if keyboardRegion == .graph, !graphFolded { setGraphFolded(true) } else { focusDockedGraph() }
+            guard keyboardRegion == .graph, !graphFolded else { return focusDockedGraph() }
+            if canFoldGraph { setGraphFolded(true) } else { leaveGraph() }
             return
         }
         // With the sidebar hidden the dropdown takes the top left corner.

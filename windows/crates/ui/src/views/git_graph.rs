@@ -21,7 +21,7 @@ use crate::core::util::{branch_exact_text, branch_relative_text, commit_date_tex
 use crate::geom::{Color, Point, Rect};
 use crate::icons::Icon;
 use crate::input::{Event, Key};
-use crate::layout::Region;
+use crate::layout::{Preset, Region};
 use crate::app::settings::AuthorAvatars;
 use crate::paint::{CursorIcon, ImageSource, Overflow, Placement, TextStyle, VectorPath, Weight};
 use crate::platform::Platform;
@@ -1028,7 +1028,12 @@ fn toolbar(app: &mut App, ui: &mut Ui, rect: Rect) {
         app.toggle_git_graph_maximized();
     }
     let pin = button.offset(s + t.s(2.0), 0.0);
-    if icon_button(ui, Id::new("graph-pin"), pin, Icon::Pin, &l("Pin above Changes and the diff", "固定在「变更」和 diff 上方"), true, false).clicked {
+    let tip = if app.settings.layout == Preset::Horizontal {
+        l("Pin left of Changes", "固定在「变更」左侧")
+    } else {
+        l("Pin above Changes and the diff", "固定在「变更」和 diff 上方")
+    };
+    if icon_button(ui, Id::new("graph-pin"), pin, Icon::Pin, &tip, true, false).clicked {
         app.toggle_graph();
         return;
     }

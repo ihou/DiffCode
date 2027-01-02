@@ -3,8 +3,19 @@
 use super::project::{ProjectId, ProjectTab};
 use super::{ids, App, Popup};
 use crate::core::lang::l;
-use crate::geom::Rect;
-use crate::layout::{self, Preset, Region, SizeKey, Solution};
+use crate::geom::{Rect, Size};
+use crate::layout::{self, Preset, Region, SizeKey, Sizes, Solution};
+
+/// The widths a drag in the horizontal plan is showing (#233): the columns move together from the widths they had when it
+/// began, while the settings wait until the line is let go of. They stay on screen after that, until the plan, the parts
+/// shown or the window's size change: in a window too small for all of them, the settings would squeeze the columns anew.
+pub(crate) struct RowPreview {
+    shown: Vec<Region>,
+    window: Size,
+    sizes: Sizes,
+    /// The widths when the drag began; None once it has ended.
+    from: Option<Sizes>,
+}
 
 impl App {
     /// The parts this window can show now: the list, the terminals and the graph need a project to show.
@@ -201,6 +212,43 @@ impl App {
             self.settings.list_visible = self.list_visible;
             self.settings.viewer_visible = self.viewer_visible;
             self.settings.graph_visible = self.graph_visible;
+            self.settings.save();
+        }
+    }
+
+    // MARK: The lines of the horizontal plan (#233)
+
+    /// The lengths the window is laid out by now: what a drag in the horizontal plan shows, or the settings'.
+    pub(crate) fn lengths(&mut self, shown: &[Region], window: Size) -> Sizes {
+        let horizontal = self.settings.layout == Preset::Horizontal;
+        self.row_preview = self.row_preview.take().filter(|p| horizontal && p.shown == shown && p.window == window);
+        self.row_preview.as_ref().map_or_else(|| self.settings.layout_sizes(), |p| p.sizes)
+    }
+
+    /// The line of `key` in the horizontal plan is held, `moved` from where it was taken. `layout` is what shows now.
+    pub(crate) fn drag_row(&mut self, key: SizeKey, moved: f32, layout: &Solution) {
+        let from = match self.row_preview.as_ref().and_then(|p| p.from) {
+            Some(from) => from,
+            None if moved.round() == 0.0 => return,
+            None => layout::horizontal_snapshot(layout, &self.settings.layout_sizes()),
+        };
+        let shown: Vec<Region> = self.shown_regions();
+        if let Some(sizes) = layout::horizontal_drag(key, moved, &shown, layout.bounds, &from) {
+            self.row_preview = Some(RowPreview { shown, window: layout.bounds.size(), sizes, from: Some(from) });
+        }
+    }
+
+    /// No line of the horizontal plan is held any more: the widths of the columns that were dragged are kept, and no
+    /// other, so that what a small window squeezed for now does not become what was asked for.
+    pub(crate) fn end_row_drag(&mut self) {
+        let Some(preview) = &mut self.row_preview else { return };
+        let Some(from) = preview.from.take() else { return };
+        let sizes = preview.sizes;
+        let changed = layout::horizontal_changes(&from, &sizes);
+        for key in &changed {
+            *self.settings.sizes.get_mut(*key) = sizes.get(*key);
+        }
+        if !changed.is_empty() {
             self.settings.save();
         }
     }
@@ -465,6 +513,109 @@ mod tests {
     fn focused(app: &mut App) -> Option<crate::ui::Id> {
         app.focus = app.focus_request.take().or(app.focus);
         app.focus
+    }
+
+    // The lines of the single row (#233).
+
+    /// Draws nothing, but does to the layout what a frame does.
+    fn laid_out(app: &mut App, window: Rect) -> Solution {
+        let shown = app.shown_regions();
+        let lengths = app.lengths(&shown, window.size());
+        layout::solve(app.settings.layout, &shown, window, &lengths, layout::VIEWER_HEADER)
+    }
+
+    fn widths(layout: &Solution) -> Vec<f32> {
+        layout.rects.iter().map(|(_, r)| r.w).collect()
+    }
+
+    #[test]
+    fn a_line_of_the_single_row_is_dragged_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &[("shop", 1)]);
+        app.set_layout(Preset::Horizontal);
+        app.terminals.visible = false;
+        app.toggle_graph();
+        let wide = Rect::new(0.0, 0.0, 2400.0, 1000.0);
+        let first = laid_out(&mut app, wide);
+        assert_eq!(widths(&first), [240.0, 656.0, 300.0, 1201.0]);
+        let kept = |app: &App| SizeKey::HORIZONTAL.map(|key| app.settings.sizes.kept(key));
+        assert_eq!(kept(&app), [None; 4]);
+
+        // Held without being moved, and let go of: nothing.
+        app.drag_row(SizeKey::GraphWidth, 0.0, &first);
+        app.end_row_drag();
+        assert_eq!((kept(&app), app.row_preview.is_none()), ([None; 4], true));
+
+        // Each step counts from where the drag began, and nothing is kept until it ends.
+        for (moved, now) in [(60.0, [240.0, 716.0, 240.0, 1201.0]), (100.0, [240.0, 756.0, 236.0, 1165.0]), (40.0, [240.0, 696.0, 260.0, 1201.0])] {
+            let layout = laid_out(&mut app, wide);
+            app.drag_row(SizeKey::GraphWidth, moved, &layout);
+            assert_eq!(widths(&laid_out(&mut app, wide)), now, "{moved}");
+            assert_eq!(kept(&app), [None; 4]);
+        }
+        app.end_row_drag();
+        assert_eq!(kept(&app), [None, Some(696.0), Some(260.0), None]);
+        assert_eq!(widths(&laid_out(&mut app, wide)), [240.0, 696.0, 260.0, 1201.0]);
+        assert_eq!(Settings::load(&dir.path().join("settings.ini")).sizes.graph_width, Some(696.0), "and the next time");
+        assert_eq!((app.settings.sizes.sidebar_width, app.settings.sizes.list_width), (240.0, 300.0), "the other layouts' stay");
+
+        // Pulled back to where it was: as before, with nothing written.
+        let layout = laid_out(&mut app, wide);
+        app.drag_row(SizeKey::HorizontalSidebarWidth, 90.0, &layout);
+        let layout = laid_out(&mut app, wide);
+        app.drag_row(SizeKey::HorizontalSidebarWidth, 0.0, &layout);
+        assert_eq!(widths(&laid_out(&mut app, wide)), [240.0, 696.0, 260.0, 1201.0]);
+        app.end_row_drag();
+        assert_eq!(kept(&app), [None, Some(696.0), Some(260.0), None]);
+    }
+
+    /// In a small window a drag keeps what it shows, and a bigger one brings back what the others had been.
+    #[test]
+    fn a_small_windows_squeeze_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &[("shop", 1)]);
+        app.set_layout(Preset::Horizontal);
+        app.terminals.visible = false;
+        app.toggle_graph();
+        let (small, wide) = (Rect::new(0.0, 0.0, 1200.0, 800.0), Rect::new(0.0, 0.0, 2400.0, 1000.0));
+        let before = laid_out(&mut app, small);
+        assert!(widths(&before)[0] < 240.0);
+        app.drag_row(SizeKey::GraphWidth, 15.0, &before);
+        let held = widths(&laid_out(&mut app, small));
+        app.end_row_drag();
+        assert_eq!(widths(&laid_out(&mut app, small)), held, "no jump once it is let go of");
+        assert_eq!(app.settings.sizes.horizontal_sidebar_width, None);
+        assert_eq!(widths(&laid_out(&mut app, wide))[0], 240.0);
+        assert!(app.row_preview.is_none());
+        // Another layout has nothing of it either.
+        let layout = laid_out(&mut app, small);
+        app.drag_row(SizeKey::GraphWidth, 15.0, &layout);
+        app.set_layout(Preset::Standard);
+        let lengths = app.lengths(&app.shown_regions(), small.size());
+        assert_eq!(lengths, app.settings.layout_sizes());
+    }
+
+    /// The graph's shortcut, pressed again in it, folds it, or where it cannot fold goes back to the list: it must not
+    /// be found folded in the next layout.
+    #[test]
+    fn the_graph_does_not_fold_in_the_single_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &[("shop", 2)]);
+        wait(&mut app, "the first look", |a| a.projects.iter().all(|p| p.has_loaded));
+        app.set_layout(Preset::Horizontal);
+        app.toggle_graph();
+        assert!(!app.can_fold_graph());
+        app.toggle_git_graph();
+        assert_eq!(focused(&mut app), Some(ids::graph()));
+        app.toggle_git_graph();
+        assert_ne!(focused(&mut app), Some(ids::graph()));
+        assert!(!app.settings.graph_folded);
+        app.set_layout(Preset::Standard);
+        assert!(app.graph_is_open());
+        app.toggle_git_graph();
+        app.focus = app.focus_request.take();
+        app.toggle_git_graph();
+        assert!(app.graph_folded(), "there it folds");
     }
 
     // The Git graph (#165).

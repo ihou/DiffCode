@@ -415,6 +415,8 @@ pub struct App {
     pub graph_visible: bool,
     /// The project the docked graph was read for; None while it is not open.
     pub(crate) docked_graph: Option<ProjectId>,
+    /// The widths a drag in the horizontal plan is showing (#233).
+    pub(crate) row_preview: Option<layout_actions::RowPreview>,
     /// The floor plans dropped from the switches' last button, under that button (#43).
     pub layout_picker: Option<crate::geom::Rect>,
     pub toast: Option<Toast>,
@@ -607,6 +609,7 @@ impl App {
             viewer_visible,
             graph_visible,
             docked_graph: None,
+            row_preview: None,
             layout_picker: None,
             toast: None,
             dialog: None,

@@ -29,7 +29,7 @@ pub use components::ViewState;
 
 use crate::app::App;
 use crate::geom::{Color, Rect, Size};
-use crate::layout::{self, Axis, Region, SizeKey};
+use crate::layout::{self, Axis, Preset, Region, SizeKey};
 use crate::paint::{Overflow, Weight};
 use crate::platform::Platform;
 use crate::ui::{layer, Align, Id, Ui};
@@ -99,8 +99,10 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
     // The parts that show, where the floor plan puts them (#43).
     app.sync_docked_graph();
     let preset = app.settings.layout;
+    let shown = app.shown_regions();
+    let lengths = app.lengths(&shown, content.size());
     // The viewer's header is as tall as the interface is big (#99): `viewer_panel` takes it, and the line under it.
-    let layout = layout::solve(preset, &app.shown_regions(), content, &app.settings.layout_sizes(), ui.theme.s(38.0) + 1.0);
+    let layout = layout::solve(preset, &shown, content, &lengths, ui.theme.s(38.0) + 1.0);
     let project = app.current_project().map(|p| p.id);
     // Maximized (or on its way there and back), the terminal panel is drawn over everything else, after it.
     let over = project.is_some() && (app.terminals.maximized || app.terminals.motion.is_some());
@@ -133,11 +135,22 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
 
     // Over the panels' edges, so a drag there resizes rather than selects. The drag starts from the length on screen,
     // which a small window may have made shorter than the one kept.
+    let mut row_held = false;
     for d in layout.dividers.clone().into_iter().filter(|_| !over) {
         let vertical = d.axis == Axis::Row;
         let rect = if vertical { Rect::new(d.line.x - 3.0, d.line.y, 7.0, d.line.h) } else { Rect::new(d.line.x, d.line.y - 3.0, d.line.w, 7.0) };
-        let mut value = d.length;
         let id = Id::new("split").with(d.key.name());
+        if preset == Preset::Horizontal {
+            // A line here passes its push on from column to column (#233): how far it was moved counts, not one length.
+            let mut moved = 0.0;
+            let done = splitter(ui, id, rect, vertical, &mut moved, f32::NEG_INFINITY, f32::INFINITY, 1.0);
+            if ui.st.is_active(id) && !done {
+                row_held = true;
+                app.drag_row(d.key, moved, &layout);
+            }
+            continue;
+        }
+        let mut value = d.length;
         let done = splitter(ui, id, rect, vertical, &mut value, d.least, d.most, d.sign);
         if (value - d.length).abs() >= 0.5 {
             match d.key {
@@ -151,6 +164,9 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
         if done {
             app.settings.save();
         }
+    }
+    if !row_held {
+        app.end_row_drag();
     }
 
     if let Some(project) = project.filter(|_| over) {

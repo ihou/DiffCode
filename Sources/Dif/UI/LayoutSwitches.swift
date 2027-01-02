@@ -233,7 +233,7 @@ enum FloorPlan {
     }
 }
 
-/// Behind the layout button: a switch for each part there is, "the diff alone", and the six floor plans, to pick one by
+/// Behind the layout button: a switch for each part there is, "the diff alone", and the seven floor plans, to pick one by
 /// clicking it.
 struct LayoutPicker: View {
     var done: () -> Void
@@ -267,8 +267,8 @@ struct LayoutPicker: View {
                     }
                 }
             }
-            if !store.graphVisible {
-                Text(L("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在变更左侧"))
+            if preset == .horizontal, !store.graphVisible {
+                Text(PlanCard.graphHint)
                     .font(.ui(size: 11.5))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -314,7 +314,7 @@ struct FileTreePlacePicker: View {
 struct PlanCard: View {
     let preset: WindowLayout.Preset
     var drawn = WindowLayout.Region.usual
-    /// Whether the Git graph is pinned: the horizontal card always draws its column, faint while it is not (`#233`).
+    /// Whether the Git graph is pinned: the horizontal card always draws its column, faint while it is not (#233).
     var graphPinned = true
     var isSelected: Bool
     var action: () -> Void
@@ -349,7 +349,12 @@ struct PlanCard: View {
 
     private var help: String {
         guard preset == .horizontal, !graphPinned else { return preset.title }
-        return preset.title + " · " + L("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在变更左侧")
+        return preset.title + " · " + Self.graphHint
+    }
+
+    /// Said of the horizontal plan while the Git graph is not pinned.
+    static var graphHint: String {
+        L("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在「变更」左侧")
     }
 }
 

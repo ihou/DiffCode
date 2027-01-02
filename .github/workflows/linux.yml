@@ -9,9 +9,9 @@ name: Linux
 on:
   push:
     branches: [main]
-    paths: ["windows/**", "themes/**", "Tests/Markdown/**", "Tests/TestFiles/**", "Tests/ChangeDigest/**", "Tests/LineMarks/**", "release/version.env", ".github/workflows/linux.yml"]
+    paths: ["windows/**", "themes/**", "Tests/Markdown/**", "Tests/TestFiles/**", "Tests/ChangeDigest/**", "Tests/LineMarks/**", "Tests/Layout/**", "release/version.env", ".github/workflows/linux.yml"]
   pull_request:
-    paths: ["windows/**", "themes/**", "Tests/Markdown/**", "Tests/TestFiles/**", "Tests/ChangeDigest/**", "Tests/LineMarks/**", "release/version.env", ".github/workflows/linux.yml"]
+    paths: ["windows/**", "themes/**", "Tests/Markdown/**", "Tests/TestFiles/**", "Tests/ChangeDigest/**", "Tests/LineMarks/**", "Tests/Layout/**", "release/version.env", ".github/workflows/linux.yml"]
   release:
     types: [published]
   workflow_dispatch:

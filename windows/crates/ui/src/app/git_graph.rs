@@ -1285,7 +1285,8 @@ impl App {
     }
 
     /// Ctrl+Shift+`: opens the current project's Git graph under its branch in the sidebar, or closes it. The docked one
-    /// (#165) it brings the keyboard to, unfolded, and pressed again there folds.
+    /// (#165) it brings the keyboard to, unfolded, and pressed again there folds. Where it cannot fold, as in the single
+    /// row (#233), the keyboard goes back to the list.
     pub fn toggle_git_graph(&mut self) {
         if self.popup == Some(Popup::GitGraph) {
             self.dismiss_popup(true);
@@ -1294,7 +1295,11 @@ impl App {
         let Some(id) = self.selected else { return };
         if self.graph_docked() {
             if self.keyboard_region() == Some(Region::Graph) && !self.graph_folded() {
-                self.set_graph_folded(true);
+                if self.can_fold_graph() {
+                    self.set_graph_folded(true);
+                } else {
+                    self.leave_graph();
+                }
             } else {
                 self.focus_docked_graph();
             }

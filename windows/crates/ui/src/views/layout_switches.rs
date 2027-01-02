@@ -108,6 +108,7 @@ fn region_tip(app: &App, region: Region, on: bool) -> String {
         (Region::Terminal, true) => app.tip(l("Hide Terminal", "隐藏终端"), "view.terminal"),
         (Region::Terminal, false) => app.tip(l("Show Terminal", "显示终端"), "view.terminal"),
         (Region::Graph, true) => l("Unpin the Git graph: it drops down from a branch again", "取消固定 Git 树：重新从分支处弹出"),
+        (Region::Graph, false) if app.settings.layout == Preset::Horizontal => l("Pin the Git graph left of Changes", "把 Git 树固定在「变更」左侧"),
         (Region::Graph, false) => l("Pin the Git graph above Changes and the diff", "把 Git 树固定在「变更」和 diff 上方"),
     };
     let key = alone_key();
@@ -200,12 +201,28 @@ pub fn plan_rects(preset: Preset, drawn: &[Region], area: Rect, gap: f32) -> Vec
         .collect()
 }
 
+/// What the picture of a plan holds, with the graph docked or not. The single row (#233) has a column for the graph all
+/// the same, drawn faint until it is docked: where it will go is what tells that plan from the others.
+fn picture_regions(preset: Preset, docked: bool) -> &'static [Region] {
+    if docked || preset == Preset::Horizontal { &Region::ALL } else { &Region::USUAL }
+}
+
+/// Said of the single row while the graph is not docked.
+fn graph_hint() -> String {
+    l("Once the Git graph is pinned, it shows left of Changes", "固定 Git 树后，它会显示在「变更」左侧")
+}
+
 /// A floor plan in shades of the text colour, outlined: the viewer faintest, then the sidebar, the list, a docked graph,
 /// and the terminals strongest. Shades of the text read on any background; the window's own colours all but vanished
-/// on a dark one.
-pub fn draw_picture(ui: &mut Ui, preset: Preset, drawn: &[Region], area: Rect) {
+/// on a dark one. `docked` is whether the graph is: a column it does not fill yet is an outline.
+pub fn draw_picture(ui: &mut Ui, preset: Preset, drawn: &[Region], docked: bool, area: Rect) {
     let t = ui.theme;
     for (region, rect) in plan_rects(preset, drawn, area, 2.0) {
+        if region == Region::Graph && !docked {
+            ui.round(rect.inset(1.0), t.s(2.0), t.text.alpha(0.06));
+            ui.painter.stroke_round_rect(rect.inset(1.5), t.s(2.0), 1.0, t.text.alpha(0.3));
+            continue;
+        }
         let strength = match region {
             Region::Viewer => 0.18,
             Region::Sidebar => 0.32,
@@ -218,7 +235,7 @@ pub fn draw_picture(ui: &mut Ui, preset: Preset, drawn: &[Region], area: Rect) {
     ui.painter.stroke_round_rect(area.inset(0.5), t.s(4.0), 1.0, t.text.alpha(0.55));
 }
 
-/// The six floor plans in a row, small, for Settings: the one in use outlined.
+/// The seven floor plans in a row, small, for Settings: the one in use outlined.
 pub fn settings_choices(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
     let t = ui.theme;
     let size = Size::new(t.s(36.0), t.s(26.0));
@@ -231,11 +248,13 @@ pub fn settings_choices(app: &mut App, ui: &mut Ui, right: f32, cy: f32) {
         if r.hovered && !selected {
             ui.round(rect, t.s(6.0), t.hover);
         }
-        draw_picture(ui, preset, &Region::USUAL, rect.inset(t.s(3.0)));
+        let waits = preset == Preset::Horizontal && !app.graph_visible;
+        draw_picture(ui, preset, picture_regions(preset, false), !waits, rect.inset(t.s(3.0)));
         if selected {
             ui.painter.stroke_round_rect(rect.inset(0.75), t.s(6.0), 1.5, t.accent);
         }
-        ui.tooltip(&r, &preset.title());
+        let tip = if waits { format!("{} · {}", preset.title(), graph_hint()) } else { preset.title() };
+        ui.tooltip(&r, &tip);
         if r.clicked {
             app.set_layout(preset);
         }
@@ -251,7 +270,7 @@ pub fn file_tree_place(app: &mut App, ui: &mut Ui, id: Id, rect: Rect) {
     }
 }
 
-/// Dropped from the layout button: a switch for each part there is, "the diff alone", the six floor plans, to pick one
+/// Dropped from the layout button: a switch for each part there is, "the diff alone", the seven floor plans, to pick one
 /// by clicking it, and where the file tree shows.
 pub fn picker(app: &mut App, ui: &mut Ui) {
     let Some(anchor) = app.layout_picker else { return };
@@ -265,7 +284,10 @@ pub fn picker(app: &mut App, ui: &mut Ui) {
     let name_h = t.s(22.0);
     let tree_h = t.s(26.0);
     let w = card.w * 3.0 + gap * 2.0 + pad * 2.0;
-    let h = pad + title_h + gap + chip_h + gap + (card.h + name_h + t.s(14.0)) * 2.0 + tree_h + gap + t.s(32.0) + pad;
+    let rows = Preset::ALL.len().div_ceil(3) as f32;
+    // In the single row without the graph, where that will go (#233).
+    let hint_h = if app.settings.layout == Preset::Horizontal && !app.graph_visible { t.s(24.0) } else { 0.0 };
+    let h = pad + title_h + gap + chip_h + gap + (card.h + name_h + t.s(14.0)) * rows + hint_h + tree_h + gap + t.s(32.0) + pad;
     let bounds = ui.bounds().inset(6.0);
     let rect = Rect::new(anchor.right() - w, anchor.bottom() + t.s(6.0), w, h).clamped_into(&bounds).snapped(ui.painter.scale());
     let mut close = false;
@@ -331,16 +353,24 @@ pub fn picker(app: &mut App, ui: &mut Ui) {
             } else if r.hovered {
                 ui.round(cell, t.s(9.0), t.hover);
             }
-            draw_picture(ui, p, docked, Rect::new(cell.x + t.s(7.0), cell.y + t.s(7.0), cell.w - t.s(14.0), card.h - t.s(7.0)));
+            let picture = Rect::new(cell.x + t.s(7.0), cell.y + t.s(7.0), cell.w - t.s(14.0), card.h - t.s(7.0));
+            draw_picture(ui, p, picture_regions(p, app.graph_visible), app.graph_visible, picture);
             let weight = if selected { crate::paint::Weight::Semibold } else { crate::paint::Weight::Medium };
             let name = Rect::new(cell.x + t.s(7.0), cell.y + card.h + t.s(2.0), cell.w - t.s(14.0), name_h);
             ui.label_with(name, &p.title(), t.font_w(12.0, weight), if selected { t.text } else { t.text2 }, Align::Left, Overflow::Ellipsis);
+            if p == Preset::Horizontal && !app.graph_visible {
+                ui.tooltip(&r, &graph_hint());
+            }
             if r.clicked {
                 picked = Some(p);
             }
         }
+        let below = top + (card.h + name_h + t.s(14.0)) * rows;
+        if hint_h > 0.0 {
+            ui.label(Rect::new(title.x, below, title.w, t.s(16.0)), &graph_hint(), t.font(11.5), t.text3);
+        }
         // Under the projects, or a tab beside Changes and Log (#167).
-        let tree = Rect::new(title.x, top + (card.h + name_h + t.s(14.0)) * 2.0, title.w, tree_h);
+        let tree = Rect::new(title.x, below + hint_h, title.w, tree_h);
         ui.label(tree, &l("File tree", "文件树"), t.font(12.5), t.text);
         let choice = t.s(240.0);
         file_tree_place(app, ui, Id::new("picker-tree-place"), Rect::new(tree.right() - choice, tree.y, choice, tree.h));
