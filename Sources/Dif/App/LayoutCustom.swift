@@ -54,13 +54,13 @@ struct LayoutDeletedRecord: Equatable {
 @MainActor
 @Observable
 final class LayoutFlowModel {
-    var editor: WindowLayout.LayoutEditSession?
+    var editor: WindowLayout.LayoutEditSession? { didSet { locksWindowChanged?() } }
     var drag: LayoutDragState?
     var dividerDrag: LayoutDividerDragState?
     // A grip keeps sending translations from the original mouse-down even after Escape.
     @ObservationIgnored var cancelledDividerPress = false
     /// The quick-adjust modifier is down in a custom layout.
-    var modifierHeld = false
+    var modifierHeld = false { didSet { locksWindowChanged?() } }
     /// The panel whose header is lit for a quick drag.
     var quickHover: WindowLayout.Region?
     /// The panel under the pointer in the full editor.
@@ -86,6 +86,12 @@ final class LayoutFlowModel {
 
     var isEditing: Bool { editor != nil }
     var hasDeletedNotice: Bool { !deleted.isEmpty }
+
+    /// Whether a drag may start on the top row, where the system would move the window as well: the quick-adjust
+    /// modifier is down, or the editor's mask takes the whole workspace.
+    var locksWindow: Bool { modifierHeld || editor != nil }
+    /// Tells the window that `locksWindow` may have changed.
+    @ObservationIgnored var locksWindowChanged: (() -> Void)?
 }
 
 extension WindowLayout.QuickModifier {
@@ -103,6 +109,19 @@ extension AppStore {
 
     var activeCustomLayout: WindowLayout.CustomLayout? { settings.layoutLibrary.activeLayout }
     var isEditingLayout: Bool { layoutFlow.editor != nil }
+
+    /// The Window Server moves a window from its title bar without asking the app. `LayoutWindow.sendEvent` keeps a
+    /// top-row panel drag ours but cannot keep the window from following the pointer at the same time. So the window is
+    /// not movable while a drag could start there: while the quick modifier is down, for the whole editor round, and the
+    /// whole time the app is in the background, where it cannot hear the keys and the press that wakes it is too late.
+    /// Any other time it moves as before.
+    func syncWindowMovability() {
+        guard let workspace = window as? LayoutWindow, workspace.isMovable == windowLocked else { return }
+        workspace.isMovable = !windowLocked
+    }
+
+    /// Whether the workspace window is kept from moving by its title bar.
+    var windowLocked: Bool { layoutFlow.locksWindow || !appIsActive }
 
     /// A custom layout's tree as the window draws it: a folded graph takes only its header, while the saved tree keeps
     /// its unfolded height for when it opens again.
@@ -758,6 +777,11 @@ extension AppStore {
 
     func layoutMouseMoved(to point: CGPoint) {
         guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        if !isEditingLayout, activeCustomLayout != nil, !layoutFlow.modifierHeld {
+            // The key can still be down after a layout switch, an editor round, a closed popup or a restored panel, and
+            // none of them sends flagsChanged. Arm again before the next press, while the window can still be locked.
+            layoutModifierFlagsChanged(NSEvent.modifierFlags)
+        }
         if isEditingLayout {
             if layoutFlow.toolbarFrame.insetBy(dx: -2, dy: -2).contains(point) {
                 layoutFlow.editHover = nil

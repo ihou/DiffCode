@@ -613,6 +613,156 @@ final class CustomLayoutStoreTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(solution.rect(.sidebar)).minX, try XCTUnwrap(solution.rect(.viewer)).minX)
     }
 
+    /// The Window Server moves a window from its title bar without asking the app, so no event handling keeps a top-row
+    /// drag from taking the window along. The window is not movable for exactly as long as a drag may start there: while
+    /// the quick modifier is down, for the whole editor round, and the whole time the app is in the background, where it
+    /// cannot hear the keys and the press that wakes it is too late to lock.
+    func testWindowIsNotMovableWhileATopRowDragCouldStart() throws {
+        _ = NSApplication.shared
+        let (library, added) = makeLibrary([layout("Review")])
+        let store = makeStore(ownDefaults(), library: library, select: added[0].id)
+        store.appIsActive = true
+        let window = LayoutWindow(contentRect: bounds, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                  backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.toolbar = NSToolbar(identifier: "LayoutMovabilityTest")
+        window.toolbarStyle = .unifiedCompact
+        XCTAssertTrue(window.isMovable)
+        window.layoutStore = store
+        store.window = window
+        XCTAssertTrue(window.isMovable, "nothing is held yet")
+        defer { store.window = nil; window.close(); store.closeDown() }
+
+        // The key goes down and up: the window locks and comes back with it.
+        store.layoutModifierFlagsChanged(.option)
+        XCTAssertFalse(window.isMovable)
+        store.layoutModifierFlagsChanged([])
+        XCTAssertTrue(window.isMovable)
+
+        // Focus lost while the key is down. No flagsChanged may follow, so the window has to come back here.
+        store.layoutModifierFlagsChanged(.option)
+        store.cancelLayoutGesture()
+        XCTAssertTrue(window.isMovable)
+
+        // A built-in plan has no quick drag: the key alone does not lock the window.
+        store.layoutModifierFlagsChanged(.option)
+        XCTAssertFalse(window.isMovable)
+        store.selectPresetLayout(.standard)
+        XCTAssertTrue(window.isMovable)
+
+        // The editor round locks the window for its whole length, whatever the key does.
+        store.selectCustomLayout(added[0].id)
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(store.startEditingCustomLayout())
+        XCTAssertFalse(window.isMovable)
+        store.layoutModifierFlagsChanged([])
+        store.layoutModifierFlagsChanged(.option)
+        store.cancelLayoutGesture()
+        XCTAssertFalse(window.isMovable)
+        store.cancelLayoutEdit()
+        XCTAssertTrue(window.isMovable)
+
+        // A new layout's first round too, undone by Cancel and by Done alike.
+        XCTAssertTrue(store.startNewCustomLayout())
+        XCTAssertFalse(window.isMovable)
+        store.cancelLayoutEdit()
+        XCTAssertTrue(window.isMovable)
+        XCTAssertTrue(store.startEditingCustomLayout())
+        store.setLayoutEditName("Daily")
+        XCTAssertTrue(store.finishLayoutEdit())
+        XCTAssertTrue(window.isMovable)
+
+        // In the background the app cannot hear the keys at all. The window is locked before any press can wake it,
+        // and a key event that does arrive changes nothing until the app is frontmost again.
+        store.appIsActive = false
+        XCTAssertFalse(window.isMovable)
+        store.layoutModifierFlagsChanged([])
+        store.layoutModifierFlagsChanged(.option)
+        store.layoutModifierFlagsChanged([])
+        XCTAssertFalse(window.isMovable)
+        store.appIsActive = true
+        XCTAssertTrue(window.isMovable)
+        store.startEditingCustomLayout()
+        store.appIsActive = false
+        store.appIsActive = true
+        XCTAssertFalse(window.isMovable, "the editor round keeps its own lock")
+        store.cancelLayoutEdit()
+        XCTAssertTrue(window.isMovable)
+
+        // Only the workspace's own window class is locked; a single file's window moves as ever.
+        store.appIsActive = false
+        let plain = NSWindow(contentRect: bounds, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        plain.isReleasedWhenClosed = false
+        store.window = plain
+        XCTAssertTrue(plain.isMovable)
+        plain.close()
+        store.window = window
+        XCTAssertFalse(window.isMovable)
+
+        // The other quick modifier locks the same way.
+        store.appIsActive = true
+        var edited = store.settings.layoutLibrary
+        edited.modifier = .shift
+        store.settings.layoutLibrary = edited
+        store.layoutModifierFlagsChanged(.option)
+        XCTAssertTrue(window.isMovable)
+        store.layoutModifierFlagsChanged(.shift)
+        XCTAssertFalse(window.isMovable)
+        store.discardLayoutTransients()
+        XCTAssertTrue(window.isMovable)
+    }
+
+    /// The press that wakes the app can come before NSApp reports it active. A plain press opens the background lock so
+    /// that AppKit's own title bar drag starts as ever; a quick drag on the top row keeps the lock and is taken instead.
+    func testThePressThatWakesTheAppOpensTheLockForAppKitsOwnDrag() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSApp.isActive, "the test process has the keyboard; the background cannot be imitated")
+        let (library, added) = makeLibrary([layout("Review")])
+        let store = makeStore(ownDefaults(), library: library, select: added[0].id)
+        store.appIsActive = true
+        let window = LayoutWindow(contentRect: bounds, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                  backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.toolbar = NSToolbar(identifier: "LayoutMovabilityTest")
+        window.toolbarStyle = .unifiedCompact
+        window.layoutStore = store
+        store.window = window
+        defer { store.window = nil; window.close(); store.closeDown() }
+        let height = try XCTUnwrap(window.contentView).bounds.height
+        func press(at point: NSPoint, flags: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: flags,
+                                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            window.sendEvent(event)
+        }
+
+        // In the background the app cannot hear the keys at all, so the window is locked before any press.
+        store.appIsActive = false
+        XCTAssertFalse(window.isMovable)
+        store.layoutModifierFlagsChanged([])
+        store.layoutModifierFlagsChanged(.option)
+        store.layoutModifierFlagsChanged([])
+        XCTAssertFalse(window.isMovable)
+
+        // A plain press: the lock opens for AppKit, and the app coming forward settles it.
+        try press(at: NSPoint(x: 500, y: height / 2))
+        XCTAssertTrue(window.isMovable)
+        store.appIsActive = true
+        XCTAssertTrue(window.isMovable)
+
+        // Option held on the top row: that press is a panel drag, and the window stays where it is.
+        store.appIsActive = false
+        XCTAssertFalse(window.isMovable)
+        try press(at: NSPoint(x: 185, y: height - 15), flags: .option)
+        XCTAssertFalse(window.isMovable)
+        XCTAssertEqual(store.layoutFlow.drag?.region, .sidebar)
+        XCTAssertFalse(store.layoutFlow.drag?.lifted ?? true)
+        store.cancelLayoutGesture()
+        XCTAssertFalse(window.isMovable, "back in the background, locked again")
+    }
+
     func testEscapeIgnoresTheRestOfTheDividerPress() throws {
         let (library, added) = makeLibrary([layout("Review")])
         let store = makeStore(ownDefaults(), library: library, select: added[0].id)

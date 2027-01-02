@@ -217,7 +217,10 @@ final class AppStore {
     @ObservationIgnored var afterOverwriting: ((Bool) -> Void)?
     /// The last tick on a new file being carried out (`setTracked`): the next one waits for it.
     @ObservationIgnored var trackingWork: Task<Void, Never>?
-    @ObservationIgnored weak var window: NSWindow?
+    @ObservationIgnored weak var window: NSWindow? { didSet { syncWindowMovability() } }
+    /// Whether the app is frontmost. In the background no key reaches the window, so its custom layout locks it against
+    /// moving until a press brings the app back.
+    @ObservationIgnored var appIsActive = NSApp?.isActive ?? true { didSet { syncWindowMovability() } }
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?
     /// When the next look at a repository on another computer is due (`pollRepositories`).
@@ -302,6 +305,7 @@ final class AppStore {
         finder.store = self
         terminals.store = self
         gitGraph.store = self
+        layoutFlow.locksWindowChanged = { [weak self] in self?.syncWindowMovability() }
         if comparesTexts { leaveViewerAlone() }
     }
 

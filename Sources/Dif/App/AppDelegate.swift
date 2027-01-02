@@ -430,6 +430,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        // First, so a press that woke the app finds the window unlocked by the time AppKit's own title bar drag starts.
+        stores.forEach { $0.appIsActive = true }
         stores.forEach { $0.visibilityChanged() }
         stores.forEach { $0.currentProject?.lookAgain() }
         Project.checkForCodex(stores.compactMap(\.currentProject))
@@ -466,6 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stores.forEach { $0.cancelLayoutGesture() }
         stores.forEach { $0.terminals.leftFront() }
         stores.forEach { $0.visibilityChanged() }
+        stores.forEach { $0.appIsActive = false }
     }
 
     func applicationDidHide(_ notification: Notification) {
@@ -811,7 +814,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let keyStore: AppStore? = matched ?? (event.window == nil ? self.store : nil)
             switch event.type {
             case .flagsChanged:
-                if let keyStore { keyStore.layoutModifierFlagsChanged(event.modifierFlags) }
+                // The key is down for every window at once: a press on a window that is not the key one must find its
+                // top row armed too, before that press makes it the key one.
+                self.stores.forEach { store in
+                    guard store.window is LayoutWindow else { return }
+                    store.layoutModifierFlagsChanged(event.modifierFlags)
+                }
                 // Shift still modifies typing and Redo, but a double tap must not open a project search over the editor.
                 if store.isEditingLayout {
                     self.shiftDownAt = nil
@@ -1110,6 +1118,9 @@ final class LayoutWindow: NSWindow {
                 trackingHeader = store.layoutFlow.drag != nil
                 if trackingHeader { return }
             }
+            // The press that wakes the app can reach the window before NSApp reports the app active. A plain press must
+            // still let AppKit's own title bar drag start, so the background lock opens for it; becoming active settles it.
+            if !NSApp.isActive, !store.layoutFlow.locksWindow { isMovable = true }
         case .leftMouseDragged, .leftMouseUp:
             // A mouse event can be the first indication that the modifier was released. Check it before
             // either the title bar or the content overlay can commit this drag.
