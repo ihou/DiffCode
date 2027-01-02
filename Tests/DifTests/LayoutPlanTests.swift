@@ -337,4 +337,26 @@ final class LayoutPlanTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(foldedSolution.rect(.graph)).height, WindowLayout.viewerHeader, accuracy: 0.01)
         XCTAssertEqual(folded.settingGraphLength(310), plan, "unfolding puts the saved tree back")
     }
+
+    /// The tree, its hidden parts and the state of the library survive JSON round trips.
+    func testPlanAndLibraryRoundTripThroughJSON() throws {
+        let plan = WindowLayout.plan(for: .horizontal, sizes: sizes())
+        var library = WindowLayout.LayoutLibrary()
+        let first = try XCTUnwrap(library.add(name: "Review", plan: plan, hidden: [.terminal, .graph], graphFolded: true))
+        let second = try XCTUnwrap(library.add(name: "Office", plan: plan.settingGraphLength(200), hidden: [.sidebar],
+                                           graphFolded: false))
+        library.activeID = second.id
+        library.lastPreset = .listTop
+        library.serial = 17
+
+        let data = try JSONEncoder().encode(library)
+        let decoded = try JSONDecoder().decode(WindowLayout.LayoutLibrary.self, from: data)
+        XCTAssertEqual(decoded, library)
+        XCTAssertEqual(decoded.activeLayout?.id, second.id)
+        XCTAssertEqual(decoded.layout(first.id)?.plan, plan)
+        XCTAssertEqual(decoded.layout(first.id)?.hidden, [.terminal, .graph])
+        XCTAssertEqual(decoded.layout(first.id)?.graphFolded, true)
+        XCTAssertEqual(decoded.serial, 17)
+        XCTAssertEqual(decoded.lastPreset, .listTop)
+    }
 }
