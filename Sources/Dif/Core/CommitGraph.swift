@@ -37,7 +37,8 @@ enum CommitGraph {
     ///
     /// A lane holds the hash of the commit it is waiting for. A commit takes the lane that waits for it
     /// (or a free one when nothing does: a branch tip), hands that lane on to its first parent, and opens
-    /// lanes for any further parents. Lanes that waited for the same commit merge into its dot.
+    /// lanes for any further parents. Lanes that waited for the same commit merge into its dot: branches off
+    /// one commit each keep a lane down to it, whatever rows lie between, as in git's own graph.
     /// Lanes are never compacted, so a line that passes a row stays in its column.
     /// The commits `keep` picks out of `commits` (listed children before parents), each with its parents replaced by
     /// its nearest picked ancestors, so the graph of what a search finds still joins up (#78). Git does not do this
@@ -117,25 +118,17 @@ enum CommitGraph {
             for lane in lanes.indices where lanes[lane] == commit.hash { lanes[lane] = nil }
 
             if let first = commit.parents.first {
-                if let existing = lanes.firstIndex(where: { $0 == first }) {
-                    // Another child already leads to this parent: join that line rather than drawing a second one.
-                    // The bend keeps this branch's colour until it meets the other line, so it reads as this branch.
-                    segments.append(.init(span: .outOfNode, from: column, to: existing, color: color))
-                } else {
-                    lanes[column] = first
-                    colors[column] = color
-                    segments.append(.init(span: .outOfNode, from: column, to: column, color: color))
-                }
+                // Another lane may wait for this parent already: this one keeps its own all the same, so the line
+                // meets the parent's dot where the branch forks, not beside whichever of its children was listed first.
+                lanes[column] = first
+                colors[column] = color
+                segments.append(.init(span: .outOfNode, from: column, to: column, color: color))
                 for parent in commit.parents.dropFirst() {
-                    if let existing = lanes.firstIndex(where: { $0 == parent }) {
-                        segments.append(.init(span: .outOfNode, from: column, to: existing, color: colors[existing]))
-                    } else {
-                        let lane = freeLane()
-                        lanes[lane] = parent
-                        colors[lane] = nextColor
-                        nextColor += 1
-                        segments.append(.init(span: .outOfNode, from: column, to: lane, color: colors[lane]))
-                    }
+                    let lane = freeLane()
+                    lanes[lane] = parent
+                    colors[lane] = nextColor
+                    nextColor += 1
+                    segments.append(.init(span: .outOfNode, from: column, to: lane, color: colors[lane]))
                 }
             }
 

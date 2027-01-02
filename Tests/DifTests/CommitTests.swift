@@ -35,12 +35,41 @@ final class CommitGraphTests: XCTestCase {
         XCTAssertTrue(rows[0].segments.contains { $0.span == .outOfNode && $0.to == 1 })
         // While a2 is drawn, the branch passes by in lane 1.
         XCTAssertTrue(rows[1].segments.contains { $0.span == .through && $0.from == 1 })
-        // b1 leads to base, which lane 0 already waits for: the line joins it instead of opening a third lane.
-        XCTAssertTrue(rows[3].segments.contains { $0.span == .outOfNode && $0.from == 1 && $0.to == 0 })
+        // b1 leads to base, which lane 0 already waits for: its line keeps lane 1 down to base rather than opening a third.
+        XCTAssertTrue(rows[3].segments.contains { $0.span == .outOfNode && $0.from == 1 && $0.to == 1 })
         XCTAssertEqual(rows.map(\.width).max(), 2)
         // Both lines end in base's dot.
-        XCTAssertEqual(rows[4].segments.filter { $0.span == .intoNode }.count, 1)
+        XCTAssertEqual(rows[4].segments.filter { $0.span == .intoNode }.map(\.from), [0, 1])
         XCTAssertEqual(rows[4].column, 0)
+    }
+
+    func testABranchKeepsItsLaneDownToTheCommitItForksFrom() {
+        //   t   b2
+        //   |   b1
+        //   |   |   o2
+        //   |   |   o1
+        //   |   |   |
+        //   |  /    |    t and b fork from main, o from older
+        //   main    |
+        //   |      /
+        //   older
+        let rows = CommitGraph.layout([
+            commit("t", "main"),
+            commit("b2", "b1"), commit("b1", "main"),
+            commit("o2", "o1"), commit("o1", "older"),
+            commit("main", "older"), commit("older"),
+        ])
+        XCTAssertEqual(rows.map(\.column), [0, 1, 1, 2, 2, 0, 0])
+        // Lane 0 waits for main already when b1 is listed. Bending into it there would draw b as forking above o2,
+        // so b's line keeps its lane and colour past o to main's dot.
+        let b = rows[1].color
+        XCTAssertTrue(rows[2].segments.contains { $0.span == .outOfNode && $0.from == 1 && $0.to == 1 && $0.color == b })
+        for row in rows[3...4] {
+            XCTAssertTrue(row.segments.contains { $0.span == .through && $0.from == 1 && $0.color == b })
+        }
+        XCTAssertEqual(rows[5].segments.filter { $0.span == .intoNode }.map(\.from), [0, 1])
+        // The same for o's line, which main's lane already leads to.
+        XCTAssertEqual(rows[6].segments.filter { $0.span == .intoNode }.map(\.from), [0, 2])
     }
 
     func testTwoTipsOfUnrelatedBranchesGetTheirOwnLanesAndColours() {
