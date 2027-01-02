@@ -92,6 +92,212 @@ final class LayoutPlanTests: XCTestCase {
         XCTAssertEqual(plan.treeLine, line)
     }
 
+    /// The two diagonals cut a target into four triangles, and the nearer edge wins. Every side's sample point is
+    /// read as that side, and each side highlights the matching half rectangle with its plus in the centre.
+    func testDockSideAndZonesCoverTheFourEdges() {
+        let rect = CGRect(x: 100, y: 50, width: 400, height: 300)
+        let centre = CGPoint(x: rect.midX, y: rect.midY)
+        for side in WindowLayout.DockSide.allCases {
+            let point = WindowLayout.sidePoint(in: rect, side: side)
+            XCTAssertEqual(WindowLayout.dockSide(at: point, in: rect), side)
+            let zone = WindowLayout.dockZone(rect, side: side)
+            XCTAssertTrue(zone.contains(point), "\(side)'s sample lies in its half")
+            XCTAssertEqual(zone.width, side == .top || side == .bottom ? rect.width : rect.width / 2)
+            XCTAssertEqual(zone.height, side == .left || side == .right ? rect.height : rect.height / 2)
+            let plus = CGPoint(x: zone.midX, y: zone.midY)
+            XCTAssertEqual(WindowLayout.dockSide(at: plus, in: rect), side, "the centre of the half is that side")
+        }
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: rect.minX + 5, y: centre.y), in: rect), .left)
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: rect.maxX - 5, y: centre.y), in: rect), .right)
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: centre.x, y: rect.minY + 5), in: rect), .top)
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: centre.x, y: rect.maxY - 5), in: rect), .bottom)
+        // A point in the upper left triangle but nearer the left edge is left, though it is above the middle.
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: rect.minX + 20, y: rect.minY + 70), in: rect), .left)
+        XCTAssertEqual(WindowLayout.dockSide(at: CGPoint(x: rect.minX + 130, y: rect.minY + 20), in: rect), .top)
+        // Degenerate rectangles do not divide by zero.
+        XCTAssertEqual(WindowLayout.dockSide(at: centre, in: .zero), .top)
+    }
+
+    /// Removing a panel leaves its old room to the diff: the other parts hold their sizes and the diff grows by the
+    /// removed panel and the line between them.
+    func testRemovingAPanelLetsTheDiffAbsorbItsRoom() throws {
+        let plan = WindowLayout.plan(for: .standard, sizes: sizes())
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 900)
+        let shown = WindowLayout.Region.usual
+        let before = WindowLayout.solve(plan, shown: shown, in: bounds)
+        let oldTerminal = try XCTUnwrap(before.rect(.terminal))
+        let oldViewer = try XCTUnwrap(before.rect(.viewer))
+        let oldList = try XCTUnwrap(before.rect(.list))
+
+        let removal = plan.removing(.terminal, shown: shown, in: bounds)
+        let remaining = try XCTUnwrap(removal.plan)
+        let lifted = try XCTUnwrap(removal.lifted)
+        XCTAssertFalse(WindowLayout.planContains(.terminal, in: remaining.root))
+        XCTAssertEqual(lifted.region, .terminal)
+        XCTAssertEqual(lifted.width, Double(oldTerminal.width), accuracy: 0.01)
+        XCTAssertEqual(lifted.height, Double(oldTerminal.height), accuracy: 0.01)
+        XCTAssertEqual(lifted.axis, .column, "it lay in a column with the diff")
+
+        let after = WindowLayout.solve(remaining, shown: shown, in: bounds)
+        XCTAssertNil(after.rect(.terminal))
+        let newViewer = try XCTUnwrap(after.rect(.viewer))
+        let newList = try XCTUnwrap(after.rect(.list))
+        XCTAssertEqual(newViewer.width, oldViewer.width, accuracy: 0.01, "the diff keeps its width")
+        XCTAssertEqual(newViewer.height, oldViewer.height + oldTerminal.height + 1, accuracy: 0.01,
+                       "the diff takes the terminal's height and its line")
+        XCTAssertEqual(newList, oldList)
+    }
+
+    /// A panel lifted out of a row and dropped beside another panel in that row keeps the width it had; its height
+    /// becomes the full height of the row.
+    func testSameAxisMoveKeepsThePanelsWidth() throws {
+        let plan = WindowLayout.Plan(root: .split(.row, [
+            .init(.leaf(.sidebar), .fixed(300)),
+            .init(.leaf(.list), .fixed(250)),
+            .init(.leaf(.viewer), .flex),
+        ]))
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 800)
+        let shown: Set<WindowLayout.Region> = [.sidebar, .list, .viewer]
+        let removal = plan.removing(.sidebar, shown: shown, in: bounds)
+        let live = try XCTUnwrap(removal.plan)
+        let lifted = try XCTUnwrap(removal.lifted)
+        XCTAssertEqual(lifted.axis, .row)
+        XCTAssertEqual(lifted.width, 300, accuracy: 0.01)
+
+        let inserted = try XCTUnwrap(live.inserting(lifted, onto: .viewer, side: .right, shown: shown, in: bounds))
+        let solved = WindowLayout.solve(inserted, shown: shown, in: bounds)
+        let sidebar = try XCTUnwrap(solved.rect(.sidebar))
+        XCTAssertEqual(sidebar.width, 300, accuracy: 0.01, "the old width is kept in the same row")
+        XCTAssertEqual(sidebar.height, 800, accuracy: 0.01)
+        XCTAssertEqual(WindowLayout.regions(in: inserted.root), [.list, .viewer, .sidebar])
+        XCTAssertEqual(solved.rect(.list)?.width, 250)
+        XCTAssertEqual(solved.rect(.viewer)?.width ?? 0, 1600 - 300 - 250 - 2, accuracy: 0.01,
+                       "the diff takes the remaining width")
+    }
+
+    /// Moving a panel to an edge across the way it lay gives it its usual length on that axis instead of the old one.
+    func testCrossAxisMoveUsesThePreferredLength() throws {
+        let plan = WindowLayout.plan(for: .standard, sizes: sizes())
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 900)
+        let shown = WindowLayout.Region.usual
+        let removal = plan.removing(.terminal, shown: shown, in: bounds)
+        let live = try XCTUnwrap(removal.plan)
+        let lifted = try XCTUnwrap(removal.lifted)
+        XCTAssertEqual(lifted.axis, .column)
+
+        // Dropped to the left of the diff: the terminal turns from a bottom strip into a column.
+        let inserted = try XCTUnwrap(live.inserting(lifted, onto: .viewer, side: .left, shown: shown, in: bounds))
+        let solved = WindowLayout.solve(inserted, shown: shown, in: bounds)
+        let terminal = try XCTUnwrap(solved.rect(.terminal))
+        XCTAssertEqual(terminal.width, WindowLayout.preferredLength(of: .terminal, along: .row), accuracy: 0.01)
+        XCTAssertEqual(terminal.width, 460, accuracy: 0.01)
+        XCTAssertEqual(terminal.height, try XCTUnwrap(solved.rect(.viewer)).height, accuracy: 0.01,
+                       "it takes the full height of the row it joined")
+        // The diff gives up the room and the other panels keep theirs.
+        XCTAssertEqual(solved.rect(.list)?.width, 300)
+    }
+
+    /// A panel dropped at the bottom of a diff when it came from a column keeps its old height instead of the default.
+    func testSameAxisCrossSplitMoveKeepsTheOldHeight() throws {
+        let sizes = sizes()
+        let plan = WindowLayout.plan(for: .standard, sizes: sizes)
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 900)
+        let shown = WindowLayout.Region.usual
+        let removal = plan.removing(.terminal, shown: shown, in: bounds)
+        let live = try XCTUnwrap(removal.plan)
+        var lifted = try XCTUnwrap(removal.lifted)
+        // Pretend it was shortened by the user before the move.
+        lifted.height = 222
+        let inserted = try XCTUnwrap(live.inserting(lifted, onto: .viewer, side: .bottom, shown: shown, in: bounds))
+        let solved = WindowLayout.solve(inserted, shown: shown, in: bounds)
+        XCTAssertEqual(try XCTUnwrap(solved.rect(.terminal)).height, 222, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(solved.rect(.terminal)).width, try XCTUnwrap(solved.rect(.viewer)).width)
+    }
+
+    /// Inserting a panel takes its room from the diff first, leaving the other panels in the split at their sizes.
+    func testInsertionTakesRoomFromTheDiffFirst() throws {
+        let plan = WindowLayout.Plan(root: .split(.row, [
+            .init(.leaf(.sidebar), .fixed(240)),
+            .init(.leaf(.list), .fixed(300)),
+            .init(.leaf(.viewer), .flex),
+        ]))
+        let bounds = CGRect(x: 0, y: 0, width: 1600, height: 800)
+        let shown: Set<WindowLayout.Region> = [.sidebar, .list, .viewer, .terminal]
+        let lift = WindowLayout.Lift(region: .terminal, width: 400, height: 800, axis: .column)
+        let inserted = try XCTUnwrap(plan.inserting(lift, onto: .viewer, side: .right, shown: shown, in: bounds))
+        let solved = WindowLayout.solve(inserted, shown: shown, in: bounds)
+        XCTAssertEqual(solved.rect(.sidebar)?.width, 240)
+        XCTAssertEqual(solved.rect(.list)?.width, 300)
+        XCTAssertEqual(try XCTUnwrap(solved.rect(.terminal)).width,
+                       WindowLayout.preferredLength(of: .terminal, along: .row),
+                       accuracy: 0.01, "cross-axis insertion uses the default width")
+        XCTAssertEqual(try XCTUnwrap(solved.rect(.viewer)).width, 1600 - 240 - 300 - 460 - 3, accuracy: 0.01,
+                       "the diff gives up the new panel's room")
+    }
+
+    /// When the diff cannot give the whole length the new panel would like, it gives down to its least first and
+    /// only the rest comes from its neighbours, in proportion to what each can spare.
+    func testInsertionTakesFromTheDiffBeforeSharingTheRest() throws {
+        let plan = WindowLayout.Plan(root: .split(.row, [
+            .init(.leaf(.sidebar), .fixed(240)),
+            .init(.leaf(.list), .fixed(300)),
+            .init(.leaf(.viewer), .flex),
+        ]))
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let shown: Set<WindowLayout.Region> = [.sidebar, .list, .viewer, .terminal]
+        let lift = WindowLayout.Lift(region: .terminal, width: 400, height: 800, axis: .column)
+        let inserted = try XCTUnwrap(plan.inserting(lift, onto: .viewer, side: .right, shown: shown, in: bounds))
+        let solved = WindowLayout.solve(inserted, shown: shown, in: bounds)
+        let sidebar = try XCTUnwrap(solved.rect(.sidebar))
+        let list = try XCTUnwrap(solved.rect(.list))
+        let viewer = try XCTUnwrap(solved.rect(.viewer))
+        let terminal = try XCTUnwrap(solved.rect(.terminal))
+        XCTAssertEqual(terminal.width, 460, accuracy: 0.01)
+        XCTAssertEqual(viewer.width, 280, accuracy: 0.01, "the diff goes down to its least first")
+        XCTAssertLessThan(sidebar.width, 240, "only the remaining shortfall touches the neighbours")
+        XCTAssertGreaterThan(sidebar.width, 200)
+        XCTAssertLessThan(list.width, 300)
+        XCTAssertGreaterThan(list.width, 236)
+        // What each neighbour gave is proportional to the room it had above its least.
+        XCTAssertEqual((240 - sidebar.width) / (300 - list.width), 40.0 / 64.0, accuracy: 0.05)
+        XCTAssertEqual(sidebar.width + list.width + viewer.width + terminal.width + 3, 1200, accuracy: 0.01)
+    }
+
+    /// A drop that would leave a visible panel below its least size is refused.
+    func testAnInsertionThatWouldNotFitReturnsNil() {
+        let plan = WindowLayout.Plan(root: .leaf(.viewer))
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let lift = WindowLayout.Lift(region: .sidebar, width: 240, height: 300, axis: .row)
+        XCTAssertNil(plan.inserting(lift, onto: .viewer, side: .left, shown: [.sidebar, .viewer], in: bounds))
+        // With enough room the very same drop works.
+        let wide = CGRect(x: 0, y: 0, width: 600, height: 300)
+        XCTAssertNotNil(plan.inserting(lift, onto: .viewer, side: .left, shown: [.sidebar, .viewer], in: wide))
+    }
+
+    /// The diff absorbing a removed panel's room gives way to taking from the neighbours when there is no diff.
+    func testRemovingWithoutADiffPassesTheRoomToTheNeighbours() throws {
+        let plan = WindowLayout.Plan(root: .split(.row, [
+            .init(.leaf(.sidebar), .fixed(200)),
+            .init(.leaf(.list), .fixed(240)),
+            .init(.leaf(.terminal), .fixed(260)),
+        ]))
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        let shown: Set<WindowLayout.Region> = [.sidebar, .list, .terminal]
+        let before = WindowLayout.solve(plan, shown: shown, in: bounds)
+        let removal = plan.removing(.list, shown: shown, in: bounds)
+        let remaining = try XCTUnwrap(removal.plan)
+        let after = WindowLayout.solve(remaining, shown: shown, in: bounds)
+        XCTAssertEqual(after.rect(.viewer), nil)
+        let sidebarBefore = try XCTUnwrap(before.rect(.sidebar))
+        let sidebarAfter = try XCTUnwrap(after.rect(.sidebar))
+        let terminalBefore = try XCTUnwrap(before.rect(.terminal))
+        let terminalAfter = try XCTUnwrap(after.rect(.terminal))
+        XCTAssertGreaterThan(sidebarAfter.width, sidebarBefore.width)
+        XCTAssertGreaterThan(terminalAfter.width, terminalBefore.width)
+        XCTAssertEqual(sidebarAfter.width + terminalAfter.width + 1, 1000, accuracy: 0.01,
+                       "the remaining panels fill the room the removed one left, without a hole")
+    }
+
     /// A divider drag writes the fixed length of the child its line sizes; the solved rectangles follow at once and
     /// the divider's own limits keep it from squeezing the diff below its least.
     func testSettingAFixedLengthResizesTheTree() throws {
