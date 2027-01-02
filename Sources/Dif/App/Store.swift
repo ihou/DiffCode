@@ -48,7 +48,7 @@ final class AppStore {
     var hasOwnHeader: Bool { folders != nil || codexTurns != nil }
     /// The window with the user's project list, which alone saves it: not one folder's, nor one without projects.
     var isMainWindow: Bool { single == nil && !hasNoProjects }
-    let settings = Settings.shared
+    let settings: Settings
     let tips = FeatureTips()
     let viewer = ViewerModel()
     let quickOpen = QuickOpenModel()
@@ -57,6 +57,13 @@ final class AppStore {
     var detailsArrived = 0
     let terminals = TerminalManager()
     let gitGraph = GitGraphModel()
+    /// The custom-layout editor, its panel drags, divider drags and the deletion notice.
+    let layoutFlow = LayoutFlowModel()
+    /// Where the parts lie in the window, in points from the top-left of the workspace: what layout drags compare with.
+    @ObservationIgnored var layoutBounds = CGRect.zero
+    /// A layout is being applied or an edit's visibility is being put on the panels: visibility changes it causes are
+    /// not the user toggling a part.
+    @ObservationIgnored var applyingLayout = false
     /// Waits for the keys of a command's new shortcut in the keymap (#74).
     let shortcutRecorder = ShortcutRecorder()
     /// Where each project's branch sits in the sidebar, in window coordinates: ⌥⌘B opens the graph under it.
@@ -156,12 +163,12 @@ final class AppStore {
         didSet { viewer.container?.canvas.isCovered = popup != nil }
     }
     /// What this window shows (#43), kept for the next window and the next launch.
-    var sidebarVisible = Settings.shared.sidebarVisible { didSet { rememberParts() } }
-    var listVisible = Settings.shared.listVisible { didSet { rememberParts() } }
+    var sidebarVisible: Bool { didSet { rememberParts() } }
+    var listVisible: Bool { didSet { rememberParts() } }
     /// The viewer may be hidden too, leaving its room to the others.
-    var viewerVisible = Settings.shared.viewerVisible { didSet { rememberParts() } }
+    var viewerVisible: Bool { didSet { rememberParts() } }
     /// The Git graph docked over the list and the viewer (#165).
-    var graphVisible = Settings.shared.graphVisible { didSet { rememberParts() } }
+    var graphVisible: Bool { didSet { rememberParts() } }
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
@@ -228,7 +235,12 @@ final class AppStore {
     @ObservationIgnored var panelsBeforeMaximize: Set<WindowLayout.Region>?
 
     init(single: SingleRepository? = nil, file: SingleFile? = nil, comparesTexts: Bool = false, comparesFolders: Bool = false,
-         codexTurns: CodexTurnsModel? = nil) {
+         codexTurns: CodexTurnsModel? = nil, settings: Settings = .shared) {
+        self.settings = settings
+        sidebarVisible = settings.sidebarVisible
+        listVisible = settings.listVisible
+        viewerVisible = settings.viewerVisible
+        graphVisible = settings.graphVisible
         self.single = single
         singleFile = file
         self.comparesTexts = comparesTexts
@@ -1722,13 +1734,8 @@ final class AppStore {
     }
 
     private func rememberParts() {
-        guard settings.sidebarVisible != sidebarVisible || settings.listVisible != listVisible
-            || settings.viewerVisible != viewerVisible || settings.graphVisible != graphVisible else { return }
-        settings.sidebarVisible = sidebarVisible
-        settings.listVisible = listVisible
-        settings.viewerVisible = viewerVisible
-        settings.graphVisible = graphVisible
-        settings.save()
+        guard !applyingLayout else { return }
+        layoutVisibilityChanged()
     }
 
     func toggleSidebar() {
