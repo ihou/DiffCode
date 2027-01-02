@@ -432,6 +432,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store?.lookAgainForCodexTurns()
     }
 
+    /// A window lost the keyboard, perhaps another app took it: a panel or divider being dragged goes back.
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, let store = store(for: window), store.window === window else { return }
+        store.cancelLayoutGesture()
+    }
+
     /// The next file's window opens as large as this one was made.
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, store(for: window)?.singleFile != nil else { return }
@@ -439,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        stores.forEach { $0.cancelLayoutGesture() }
         stores.forEach { $0.terminals.leftFront() }
         stores.forEach { $0.visibilityChanged() }
     }
@@ -460,7 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A window showing `store`: the main window, or one folder's or file's (titled after it, for the Window menu and
     /// Mission Control).
     private func makeWindow(for store: AppStore) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1360, height: 840),
+        let window = LayoutWindow(contentRect: NSRect(x: 0, y: 0, width: 1360, height: 840),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = store.comparesTexts ? L("Compare Text", "比较文本")
@@ -501,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             host.sizingOptions = []
             window.contentView = host
         } else {
+            window.layoutStore = store
             let host = NSHostingView(rootView: RootView().environment(store))
             host.sizingOptions = []
             window.contentView = host
@@ -779,9 +787,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func installEventMonitor() {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .leftMouseDown]) { [weak self] event in
             guard let self else { return event }
-            let store = self.store(for: event.window) ?? self.store
+            let matched = self.store(for: event.window)
+            let store = matched ?? self.store
+            let keyStore: AppStore? = matched ?? (event.window == nil ? self.store : nil)
             switch event.type {
             case .flagsChanged:
+                if let keyStore { keyStore.layoutModifierFlagsChanged(event.modifierFlags) }
+                // Shift still modifies typing and Redo, but a double tap must not open a project search over the editor.
+                if store.isEditingLayout {
+                    self.shiftDownAt = nil
+                    self.lastShiftTap = nil
+                    return event
+                }
                 let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
                 let isShift = event.keyCode == 56 || event.keyCode == 60
                 if isShift, flags == .shift {
@@ -1004,5 +1021,61 @@ extension AppStore {
         guard let delegate = NSApp.delegate as? AppDelegate else { return }
         delegate.relaunchAfterQuit = true
         NSApp.terminate(nil)
+    }
+}
+
+/// The system toolbar can sit above the first row even with a transparent title bar. Only an
+/// explicit panel drag goes around it. Other clicks, double-clicks and window moves stay native.
+@MainActor
+final class LayoutWindow: NSWindow {
+    weak var layoutStore: AppStore?
+    private var trackingHeader = false
+
+    func canStartHeaderDrag(at location: NSPoint, flags: NSEvent.ModifierFlags) -> Bool {
+        guard let store = layoutStore, attachedSheet == nil, store.popup == nil,
+              store.isEditingLayout || (store.activeCustomLayout != nil && store.settings.layoutLibrary.modifier.isHeld(flags)),
+              let point = store.layoutPoint(fromWindow: location), point.y >= 0, point.y < store.titlebarHeight,
+              let contentView, location.y < contentView.bounds.height - 3 else { return false }
+        for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let view = standardWindowButton(button), !view.isHiddenOrHasHiddenAncestor,
+               view.convert(view.bounds, to: nil).insetBy(dx: -2, dy: -2).contains(location) { return false }
+        }
+        return store.layoutInteractionHitTest(point)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        guard let store = layoutStore else { return super.sendEvent(event) }
+        switch event.type {
+        case .leftMouseDown:
+            // A press cancelled on focus loss may never have delivered its mouse-up.
+            store.layoutFlow.cancelledDividerPress = false
+            if trackingHeader { store.cancelLayoutGesture(); trackingHeader = false }
+            if !store.isEditingLayout, store.activeCustomLayout != nil {
+                store.layoutModifierFlagsChanged(event.modifierFlags)
+            }
+            if canStartHeaderDrag(at: event.locationInWindow, flags: event.modifierFlags),
+               let point = store.layoutPoint(fromWindow: event.locationInWindow) {
+                store.layoutMouseDown(at: point)
+                trackingHeader = store.layoutFlow.drag != nil
+                if trackingHeader { return }
+            }
+        case .leftMouseDragged, .leftMouseUp:
+            // A mouse event can be the first indication that the modifier was released. Check it before
+            // either the title bar or the content overlay can commit this drag.
+            if store.layoutFlow.drag?.mode == .quick, !store.settings.layoutLibrary.modifier.isHeld(event.modifierFlags) {
+                store.layoutModifierFlagsChanged(event.modifierFlags)
+            }
+            if trackingHeader {
+                // Keep the rest of this press, including a mouse-up after Escape or modifier release.
+                if event.type == .leftMouseUp { trackingHeader = false }
+                if let point = store.layoutPoint(fromWindow: event.locationInWindow), store.layoutFlow.drag != nil {
+                    if event.type == .leftMouseUp { store.layoutMouseUp(at: point) }
+                    else { store.layoutMouseDragged(to: point) }
+                }
+                return
+            }
+        default: break
+        }
+        super.sendEvent(event)
     }
 }

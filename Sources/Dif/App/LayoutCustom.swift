@@ -388,6 +388,335 @@ extension AppStore {
         settings.save()
     }
 
+    // MARK: - Pointer coordinates and hit tests
+
+    /// Window point to the workspace's top-left coordinates (below project tabs, beside the rail).
+    func layoutPoint(fromWindow location: NSPoint) -> CGPoint? {
+        guard let window, let content = window.contentView else { return nil }
+        let inContent = content.convert(location, from: nil)
+        let top = content.isFlipped ? inContent.y : content.bounds.height - inContent.y
+        return CGPoint(x: inContent.x - railWidth, y: top - tabsHeight)
+    }
+
+    func currentLayoutPointer() -> CGPoint? {
+        guard let window else { return nil }
+        return layoutPoint(fromWindow: window.mouseLocationOutsideOfEventStream)
+    }
+
+    func layoutHeaderRect(for region: WindowLayout.Region, in solution: WindowLayout.Solution) -> CGRect? {
+        guard let rect = solution.rect(region), rect.width > 0, rect.height > 0 else { return nil }
+        let height: CGFloat
+        switch region {
+        case .terminal:
+            height = solution.atTop(region) ? titlebarHeight : UI.s(26)
+        default:
+            height = titlebarHeight
+        }
+        return CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: min(rect.height, height))
+    }
+
+    /// Whether a point lies on a divider's grab strip (the line and six points either side).
+    func isOnLayoutDivider(_ point: CGPoint, in solution: WindowLayout.Solution) -> Bool {
+        let slack: CGFloat = 6
+        for divider in solution.dividers {
+            let line = divider.line
+            if divider.axis == .row {
+                if point.y >= line.minY - slack, point.y <= line.maxY + slack,
+                   abs(point.x - line.midX) <= slack { return true }
+            } else {
+                if point.x >= line.minX - slack, point.x <= line.maxX + slack,
+                   abs(point.y - line.midY) <= slack { return true }
+            }
+        }
+        return false
+    }
+
+    /// `rect` with the divider grab strips cut out; cursor rects and hover labels use these pieces so a divider keeps
+    /// its resize pointer and its own drag.
+    func layoutRectWithoutDividers(_ rect: CGRect, in solution: WindowLayout.Solution) -> [CGRect] {
+        let slack: CGFloat = 6
+        var pieces = [rect]
+        for divider in solution.dividers {
+            let line = divider.line
+            let band: CGRect
+            if divider.axis == .row {
+                band = CGRect(x: line.midX - slack, y: -10_000, width: slack * 2, height: 30_000)
+            } else {
+                band = CGRect(x: -10_000, y: line.midY - slack, width: 30_000, height: slack * 2)
+            }
+            var next: [CGRect] = []
+            for piece in pieces {
+                guard piece.intersects(band) else {
+                    next.append(piece)
+                    continue
+                }
+                if divider.axis == .row {
+                    let left = CGRect(x: piece.minX, y: piece.minY, width: max(0, band.minX - piece.minX), height: piece.height)
+                    let right = CGRect(x: band.maxX, y: piece.minY, width: max(0, piece.maxX - band.maxX), height: piece.height)
+                    if left.width > 0.5 { next.append(left) }
+                    if right.width > 0.5 { next.append(right) }
+                } else {
+                    let top = CGRect(x: piece.minX, y: piece.minY, width: piece.width, height: max(0, band.minY - piece.minY))
+                    let bottom = CGRect(x: piece.minX, y: band.maxY, width: piece.width, height: max(0, piece.maxY - band.maxY))
+                    if top.height > 0.5 { next.append(top) }
+                    if bottom.height > 0.5 { next.append(bottom) }
+                }
+            }
+            pieces = next
+        }
+        return pieces
+    }
+
+    func layoutPanelRegion(at point: CGPoint, in solution: WindowLayout.Solution, skippingDividers: Bool) -> WindowLayout.Region? {
+        if skippingDividers, isOnLayoutDivider(point, in: solution) { return nil }
+        for (region, rect) in solution.rects where rect.contains(point) { return region }
+        return nil
+    }
+
+    /// Hovering anywhere in a panel shows where to grab it. Its content keeps receiving clicks.
+    func quickHoverRegion(at point: CGPoint) -> WindowLayout.Region? {
+        guard activeCustomLayout != nil, !isEditingLayout, layoutFlow.modifierHeld,
+              !terminals.isMaximized, singleFile == nil, popup == nil,
+              layoutBounds.contains(point), let solution = currentLayoutSolution() else { return nil }
+        return layoutPanelRegion(at: point, in: solution, skippingDividers: true)
+    }
+
+    private func quickHandleRegion(at point: CGPoint) -> WindowLayout.Region? {
+        guard let region = quickHoverRegion(at: point), let solution = currentLayoutSolution(),
+              let header = layoutHeaderRect(for: region, in: solution), header.contains(point) else { return nil }
+        return region
+    }
+
+    /// Called by the AppKit overlay's hit test: whether the overlay should take a click at this layout point.
+    func layoutInteractionHitTest(_ point: CGPoint) -> Bool {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        if layoutFlow.toolbarFrame.insetBy(dx: -2, dy: -2).contains(point) { return false }
+        if isEditingLayout {
+            guard let solution = currentLayoutSolution() else { return false }
+            return layoutPanelRegion(at: point, in: solution, skippingDividers: true) != nil
+        }
+        guard layoutFlow.modifierHeld, activeCustomLayout != nil else { return false }
+        return quickHandleRegion(at: point) != nil
+    }
+
+    // MARK: - Pointer events
+
+    func layoutMouseMoved(to point: CGPoint) {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        if isEditingLayout {
+            if layoutFlow.toolbarFrame.insetBy(dx: -2, dy: -2).contains(point) {
+                layoutFlow.editHover = nil
+            } else if let solution = currentLayoutSolution() {
+                layoutFlow.editHover = layoutPanelRegion(at: point, in: solution, skippingDividers: true)
+            }
+        } else {
+            layoutFlow.editHover = nil
+            if layoutFlow.modifierHeld {
+                layoutFlow.quickHover = quickHoverRegion(at: point)
+            } else {
+                layoutFlow.quickHover = nil
+            }
+        }
+    }
+
+    func layoutMouseExited() {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        layoutFlow.quickHover = nil
+        layoutFlow.editHover = nil
+    }
+
+    /// The modifier keys changed in the window: arms the quick header hint, and cancels a quick drag when the key
+    /// comes up first.
+    func layoutModifierFlagsChanged(_ flags: NSEvent.ModifierFlags) {
+        let held = activeCustomLayout != nil && !isEditingLayout && !terminals.isMaximized && singleFile == nil
+            && popup == nil && settings.layoutLibrary.modifier.isHeld(flags)
+        if layoutFlow.drag?.mode == .quick, !held {
+            cancelLayoutDrag()
+        }
+        layoutFlow.modifierHeld = held
+        if held, layoutFlow.drag == nil, let point = currentLayoutPointer() {
+            layoutFlow.quickHover = quickHoverRegion(at: point)
+        } else if !held {
+            layoutFlow.quickHover = nil
+        }
+    }
+
+    func layoutMouseDown(at point: CGPoint) {
+        guard layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard let solution = currentLayoutSolution() else { return }
+        if let session = layoutFlow.editor {
+            guard let region = layoutPanelRegion(at: point, in: solution, skippingDividers: true) else { return }
+            armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+            let base = effectivePlan(session.draft.plan, folded: session.draft.graphFolded)
+            layoutFlow.editHover = region
+            layoutFlow.drag = LayoutDragState(mode: .edit, region: region, start: point, pointer: point,
+                                              originalPlan: base, savedPlanBefore: session.draft.plan)
+            return
+        }
+        guard let region = quickHandleRegion(at: point), let custom = activeCustomLayout else { return }
+        layoutFlow.quickReadingAnchor = captureReadingAnchor()
+        let base = effectivePlan(custom.plan, folded: custom.graphFolded)
+        layoutFlow.drag = LayoutDragState(mode: .quick, region: region, start: point, pointer: point,
+                                          originalPlan: base, savedPlanBefore: custom.plan)
+    }
+
+    func layoutMouseDragged(to point: CGPoint) {
+        guard var drag = layoutFlow.drag else { return }
+        drag.pointer = point
+        if !drag.lifted {
+            let distance = hypot(point.x - drag.start.x, point.y - drag.start.y)
+            if distance < 4.5 {
+                layoutFlow.drag = drag
+                return
+            }
+            armCurrentReadingAnchor()
+            let shown = shownRegions
+            let bounds = layoutBounds
+            let header = Double(titlebarHeight) + 1
+            let removal = drag.originalPlan.removing(drag.region, shown: shown, in: bounds, header: header)
+            guard let removed = removal.plan, let lifted = removal.lifted else {
+                layoutFlow.drag = nil
+                return
+            }
+            drag.lifted = true
+            drag.livePlan = removed
+            drag.lift = lifted
+            animateLayoutLift { layoutFlow.drag = drag }
+            updateDragTarget(at: point)
+            return
+        }
+        layoutFlow.drag = drag
+        updateDragTarget(at: point)
+    }
+
+    private func updateDragTarget(at point: CGPoint) {
+        guard var drag = layoutFlow.drag, drag.lifted, let live = drag.livePlan, let lift = drag.lift else { return }
+        drag.pointer = point
+        let bounds = layoutBounds
+        let header = Double(titlebarHeight) + 1
+        let shown = shownRegions
+        guard bounds.width > 0, bounds.height > 0 else {
+            drag.target = nil; drag.side = nil; drag.valid = false; drag.candidate = nil
+            layoutFlow.drag = drag
+            return
+        }
+        let solution = WindowLayout.solve(live, shown: shown, in: bounds, header: header)
+        guard let hit = solution.rects.first(where: { $0.1.contains(point) }) else {
+            drag.target = nil; drag.side = nil; drag.valid = false; drag.candidate = nil
+            layoutFlow.drag = drag
+            return
+        }
+        let (target, rect) = hit
+        let side = WindowLayout.dockSide(at: point, in: rect)
+        if drag.target == target, drag.side == side {
+            layoutFlow.drag = drag
+            return
+        }
+        drag.target = target
+        drag.side = side
+        if let candidate = live.inserting(lift, onto: target, side: side, shown: shown, in: bounds, header: header) {
+            drag.candidate = candidate
+            drag.valid = true
+        } else {
+            drag.candidate = nil
+            drag.valid = false
+        }
+        layoutFlow.drag = drag
+    }
+
+    func layoutMouseUp(at point: CGPoint) {
+        guard var drag = layoutFlow.drag else { return }
+        drag.pointer = point
+        guard drag.lifted else {
+            layoutFlow.drag = nil
+            if drag.mode == .quick { layoutFlow.quickReadingAnchor = nil }
+            return
+        }
+        layoutFlow.drag = drag
+        updateDragTarget(at: point)
+        guard let finished = layoutFlow.drag else { return }
+        commitLayoutDrag(finished)
+    }
+
+    private func savedPlan(_ candidate: WindowLayout.Plan, for drag: LayoutDragState, folded: Bool) -> WindowLayout.Plan {
+        guard folded, let height = drag.savedPlanBefore.graphFixedLength else { return candidate }
+        return candidate.settingGraphLength(height)
+    }
+
+    private func commitLayoutDrag(_ drag: LayoutDragState) {
+        let candidate = drag.valid ? drag.candidate : nil
+        switch drag.mode {
+        case .edit:
+            armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+            animateLayoutSettle {
+                if let candidate, var session = layoutFlow.editor {
+                    let folded = session.draft.graphFolded
+                    session.setPlan(savedPlan(candidate, for: drag, folded: folded))
+                    layoutFlow.editor = session
+                }
+                layoutFlow.drag = nil
+            }
+            layoutFlow.quickReadingAnchor = nil
+        case .quick:
+            guard let custom = activeCustomLayout else {
+                animateLayoutSettle { layoutFlow.drag = nil }
+                layoutFlow.quickReadingAnchor = nil
+                return
+            }
+            let previous = custom
+            let anchor = layoutFlow.quickReadingAnchor
+            armReadingAnchor(anchor, hold: 0)
+            if let candidate {
+                let saved = savedPlan(candidate, for: drag, folded: custom.graphFolded)
+                if saved != custom.plan {
+                    var library = settings.layoutLibrary
+                    var updated = custom
+                    updated.plan = saved
+                    library.update(updated)
+                    settings.layoutLibrary = library
+                    settings.save()
+                    animateLayoutSettle { layoutFlow.drag = nil }
+                    layoutFlow.quickUndo = LayoutQuickUndo(layoutID: updated.id, previous: previous, anchor: anchor)
+                    showQuickMoveToast(region: drag.region)
+                } else {
+                    animateLayoutSettle { layoutFlow.drag = nil }
+                }
+            } else {
+                animateLayoutSettle { layoutFlow.drag = nil }
+            }
+            layoutFlow.quickReadingAnchor = nil
+            releaseReadingAnchor(after: 0.6)
+        }
+    }
+
+    /// Cancels the drag in the air: Esc, the quick modifier going up, or the window losing focus.
+    func cancelLayoutDrag() {
+        guard let drag = layoutFlow.drag else { return }
+        if drag.lifted, drag.mode == .edit {
+            armReadingAnchor(layoutFlow.editReadingAnchor, hold: 0)
+        } else if drag.mode == .quick {
+            armReadingAnchor(layoutFlow.quickReadingAnchor, hold: 0)
+        }
+        if drag.lifted {
+            animateLayoutSettle { layoutFlow.drag = nil }
+        } else {
+            layoutFlow.drag = nil
+        }
+        layoutFlow.quickReadingAnchor = nil
+        if drag.mode == .quick {
+            releaseReadingAnchor(after: 0.6)
+        }
+    }
+
+    /// Cancels whatever drag is running when the window loses focus or Escape is pressed.
+    func cancelLayoutGesture() {
+        if layoutFlow.dividerDrag != nil { cancelLayoutDividerDrag() }
+        if layoutFlow.drag != nil { cancelLayoutDrag() }
+        layoutFlow.modifierHeld = false
+        layoutFlow.quickHover = nil
+        layoutFlow.editHover = nil
+    }
+
     // MARK: - Divider drags in custom layouts
 
     func layoutDividerDragged(_ divider: WindowLayout.Divider, translation: CGFloat?) {
@@ -473,6 +802,40 @@ extension AppStore {
         if !state.isEdit { releaseReadingAnchor(after: 0.6) }
     }
 
+    // MARK: - Quick move undo
+
+    private func showQuickMoveToast(region: WindowLayout.Region) {
+        let title = layoutRegionTitle(region)
+        let text = L("Moved \(title)", "已移动\(title)")
+        layoutFlow.quickToastActive = true
+        showToast(text, action: ToastAction(title: L("Undo", "撤销")) { [weak self] in
+            self?.undoQuickLayoutMove()
+        })
+    }
+
+    func undoQuickLayoutMove() {
+        guard let undo = layoutFlow.quickUndo else { return }
+        let hadToast = layoutFlow.quickToastActive
+        layoutFlow.quickUndo = nil
+        layoutFlow.quickToastActive = false
+        if hadToast { dismissToast() }
+        guard let current = settings.layoutLibrary.layout(undo.layoutID) else { return }
+        armReadingAnchor(undo.anchor ?? captureReadingAnchor())
+        var library = settings.layoutLibrary
+        var restored = current
+        restored.plan = undo.previous.plan
+        restored.hidden = undo.previous.hidden
+        restored.graphFolded = undo.previous.graphFolded
+        library.update(restored)
+        withAnimation(layoutSettleAnimation()) {
+            settings.layoutLibrary = library
+            settings.graphFolded = restored.graphFolded
+            applyLayoutHidden(restored.hidden)
+        }
+        syncVisibilityFields(hidden: restored.hidden)
+        settings.save()
+    }
+
     func clearQuickUndo(dismissToast dismiss: Bool = true) {
         guard layoutFlow.quickUndo != nil || layoutFlow.quickToastActive else { return }
         layoutFlow.quickUndo = nil
@@ -480,6 +843,20 @@ extension AppStore {
         layoutFlow.quickToastActive = false
     }
 
+    // MARK: - Modifier, rename, copy, delete
+
+    func setLayoutModifier(_ modifier: WindowLayout.QuickModifier) {
+        guard settings.layoutLibrary.modifier != modifier else { return }
+        var library = settings.layoutLibrary
+        library.modifier = modifier
+        settings.layoutLibrary = library
+        settings.save()
+        if let point = currentLayoutPointer(), layoutFlow.modifierHeld {
+            layoutFlow.modifierHeld = false
+            layoutFlow.quickHover = nil
+            _ = point
+        }
+    }
     /// The app or its window is going away: unfinished drags and edit drafts are dropped, a live divider resize is
     /// put back, and the preferences keep only the saved layout. Called before the settings are written on quit.
     func discardLayoutTransients() {

@@ -136,6 +136,7 @@ struct RootView: View {
             } else if store.hasStarted {
                 WelcomeView().placed(in: viewerRect)
             }
+            LayoutFeedbackLayer(bounds: bounds, header: header)
             if !store.terminals.isMaximized {
                 ForEach(layout.dividers, id: \.identity) { divider in
                     LayoutDivider(divider: divider, layout: layout, preset: store.settings.layout,
@@ -143,7 +144,10 @@ struct RootView: View {
                                   preview: $dragPreview)
                 }
             }
+            LayoutInteractionOverlay(store: store)
+                .frame(width: max(0, bounds.width), height: max(0, bounds.height))
         }
+        .coordinateSpace(name: "layoutSpace")
         .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
         .clipped()
     }
