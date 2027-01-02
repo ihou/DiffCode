@@ -264,13 +264,13 @@ enum FloorPlan {
 }
 
 /// One grid for presets and saved layouts: their pictures share a top and their names one baseline at the bottom.
-/// A saved layout has its two controls between them; a preset's picture grows into that room instead of stretching.
+/// A saved layout has its Edit and Delete buttons between them.
 @MainActor
 private enum LayoutCardSize {
     static let gap: CGFloat = 8
     static var width: CGFloat { max(146, UI.s(152)) }
     static var inset: CGFloat { UI.s(6) }
-    /// The saved layout's picture, and the row its two controls take.
+    /// The saved layout's picture and its row of buttons.
     static var picture: CGFloat { UI.s(56) }
     static var control: CGFloat { UI.s(24) }
     static var caption: CGFloat { UI.s(18) }
@@ -364,8 +364,8 @@ struct LayoutPicker: View {
             Text(library.layouts.isEmpty
                  ? L("New layouts start from the current arrangement. Click Done to save.",
                      "新建布局沿用当前排列，点「完成」后保存。")
-                 : L("Click Edit to change a layout, or … to rename, duplicate or delete it.",
-                     "点「编辑」修改布局，点「…」重命名、复制或删除。"))
+                 : L("Edit changes a layout, Delete removes it, and … renames, copies or deletes it.",
+                     "点「编辑」修改布局，点「删除」移除，点「…」重命名、复制或删除。"))
                 .font(.ui(size: 11.5))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -446,8 +446,8 @@ struct PlanCard: View {
     }
 }
 
-/// One saved custom layout: its thumbnail and name switch to it; the little controls under them belong to the card
-/// in use, and the … menu manages any card without switching to it first.
+/// One saved custom layout: its thumbnail and name switch to it. The Edit button belongs to the card in use; Delete
+/// is a shortcut for any card, and the … menu is the full list, which also works without switching to it first.
 private struct CustomLayoutCard: View {
     let item: WindowLayout.CustomLayout
     let isActive: Bool
@@ -482,12 +482,24 @@ private struct CustomLayoutCard: View {
                 .disabled(!active)
                 .help(active ? L("Edit this layout", "编辑这份布局")
                              : L("Switch to this layout to edit it", "切换到这份布局后可编辑"))
+                // Always red: the one button here that throws a layout away. The notice at the bottom brings it back.
+                Button {
+                    store.deleteCustomLayout(item.id)
+                } label: {
+                    Text(L("Delete", "删除"))
+                        .padding(.horizontal, UI.s(8))
+                        .frame(height: LayoutCardSize.control)
+                        .background(controlBackground(active))
+                        .foregroundStyle(Color.red)
+                        .contentShape(Rectangle())
+                }
+                .help(L("Delete this layout", "删除这份布局"))
             }
             .buttonStyle(.plain)
             .font(.ui(size: 11.5, weight: .medium))
             .foregroundStyle(active ? Color.difText : Color.difText2)
             .frame(height: LayoutCardSize.control)
-            // The name sits at the bottom of every card, under a preset's taller picture as under these controls.
+            // The name sits at the bottom of every card, under a preset's taller picture as under these buttons.
             Button {
                 store.selectCustomLayout(item.id)
                 done()
