@@ -12,7 +12,7 @@ import Foundation
 /// The Windows and Linux app does the same in `layout.rs`, checked against the same `Tests/Layout/cases.txt`.
 enum WindowLayout {
     /// A part of the window, shown or hidden on its own.
-    enum Region: String, CaseIterable, Sendable {
+    enum Region: String, CaseIterable, Sendable, Codable {
         /// The projects over the file tree.
         case sidebar
         /// Changes or Log, with the commit box or the selected commit's details.
@@ -44,7 +44,7 @@ enum WindowLayout {
     }
 
     /// How a split lays its children: side by side, left to right, or one above another.
-    enum Axis: Sendable {
+    enum Axis: String, Sendable, Codable {
         case row, column
     }
 
@@ -124,7 +124,7 @@ enum WindowLayout {
     }
 
     /// One of the seven ways the window is laid out, picked from little floor plans.
-    enum Preset: String, CaseIterable, Sendable {
+    enum Preset: String, CaseIterable, Sendable, Codable {
         /// The sidebar, the list, and the viewer with the terminals under it: the layout before there was a choice.
         case standard
         /// The terminals across the whole bottom of the window, under the sidebar too.
@@ -146,7 +146,7 @@ enum WindowLayout {
         /// The terminals stand in a column, narrow and tall: side by side they would be too narrow, so they stack.
         var terminalColumn: Bool { self == .terminalRight || self == .horizontal }
 
-        fileprivate var plan: Node {
+        var plan: Node {
             let sidebar = Child(.leaf(.sidebar), .length(.sidebarWidth))
             let list = Child(.leaf(.list), .length(.listWidth))
             let viewer = Child(.leaf(.viewer), .flex)
@@ -183,19 +183,19 @@ enum WindowLayout {
         }
     }
 
-    fileprivate indirect enum Node {
+    indirect enum Node {
         case leaf(Region)
         case split(Axis, [Child])
     }
 
     /// How much of a split a child takes: a length the user sets, or what the others leave. Each split has one child
     /// that takes what is left; when it is hidden, the last child that shows takes it instead.
-    fileprivate enum Size {
+    enum Size {
         case length(SizeKey)
         case flex
     }
 
-    fileprivate struct Child {
+    struct Child {
         var node: Node
         var size: Size
         init(_ node: Node, _ size: Size) {
@@ -218,6 +218,14 @@ enum WindowLayout {
         var length: Double
         var least: Double
         var most: Double
+        /// Where it belongs in a custom layout's tree; nil for one of the built-in plans.
+        var plan: PlanDivider? = nil
+
+        /// Unique among the dividers of one solution: a built-in's by its key, a custom tree's by where it stands.
+        var identity: String {
+            if let plan { return "plan:\(plan.path.map(String.init).joined(separator: ".")):\(plan.child)" }
+            return key.rawValue
+        }
 
         /// The length after dragging the line `moved` (rightwards or downwards) from where it was when it was `start`.
         func dragged(from start: Double, by moved: Double) -> Double {
