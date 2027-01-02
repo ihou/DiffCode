@@ -347,6 +347,46 @@ final class CustomLayoutStoreTests: XCTestCase {
         XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(id)?.graphFolded, false)
     }
 
+    /// Renaming and copying through the store change the saved library, and copying selects the new card with the
+    /// same plan, visibility and folded graph. Neither is allowed while an edit round is open.
+    func testRenamingAndCopyingCardsThroughTheStore() throws {
+        let defaults = ownDefaults()
+        var first = layout("First")
+        first.plan.setFixedLength(at: [], child: 0, to: 321)
+        first.graphFolded = true
+        let second = layout("Second")
+        let (library, added) = makeLibrary([first, second])
+        let idA = added[0].id, idB = added[1].id
+        let store = makeStore(defaults, library: library, select: idA)
+        defer { store.closeDown() }
+
+        XCTAssertTrue(store.renameCustomLayout(idA, to: "  Renamed  "))
+        XCTAssertEqual(store.settings.layoutLibrary.layout(idA)?.name, "Renamed")
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(idA)?.name, "Renamed")
+        XCTAssertFalse(store.renameCustomLayout(idA, to: "Second"), "a duplicate name is refused")
+        XCTAssertFalse(store.renameCustomLayout("missing", to: "Third"))
+
+        let savedA = try XCTUnwrap(store.settings.layoutLibrary.layout(idA))
+        XCTAssertTrue(store.copyCustomLayout(idA, named: "Copy"))
+        let copy = try XCTUnwrap(store.settings.layoutLibrary.activeLayout)
+        XCTAssertNotEqual(copy.id, idA)
+        XCTAssertEqual(copy.name, "Copy")
+        XCTAssertEqual(copy.plan, savedA.plan)
+        XCTAssertEqual(copy.hidden, savedA.hidden)
+        XCTAssertEqual(copy.graphFolded, savedA.graphFolded)
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.map(\.name), ["Renamed", "Second", "Copy"])
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.activeLayout, copy, "the copy is selected and saved")
+        XCTAssertFalse(store.copyCustomLayout(idA, named: "Copy"), "a copy cannot take an existing name")
+
+        XCTAssertTrue(store.startEditingCustomLayout())
+        XCTAssertFalse(store.renameCustomLayout(idA, to: "Other"))
+        XCTAssertFalse(store.copyCustomLayout(idA, named: "Another"))
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.count, 3)
+        store.cancelLayoutEdit()
+        XCTAssertTrue(store.renameCustomLayout(idB, to: "Renamed too"))
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(idB)?.name, "Renamed too")
+    }
+
     /// A new layout started from a built-in plan with its graph folded keeps the unfolded height in its draft and
     /// inherits the folded state; cancel restores the built-in plan's own style.
     func testNewLayoutFromAFoldedPresetKeepsItsGraphHeight() throws {
@@ -654,6 +694,128 @@ final class CustomLayoutStoreTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(store.currentLayoutSolution()?.rect(.sidebar)).width, 270, accuracy: 1)
         XCTAssertNotEqual(moved.plan, saved.plan)
         XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(id), moved, "released drag is saved at once")
+    }
+
+    // MARK: Deleting and its notice
+
+    /// Deleting the card in use switches to the last built-in chosen and restores its visibility; deleting an inactive
+    /// card leaves the workspace alone. The notice's undo puts cards back at their old places, reactivating only if
+    /// nothing else was selected meanwhile.
+    func testDeletingCardsFallsBackAndUndoRestoresWithSelectionRules() throws {
+        let defaults = ownDefaults()
+        var a = layout("A", plan: WindowLayout.plan(for: .standard, sizes: WindowLayout.Sizes()).settingGraphLength(210),
+                       hidden: [.sidebar, .list, .terminal, .graph])
+        a.plan.setFixedLength(at: [], child: 0, to: 333)
+        var aFolded = a
+        aFolded.graphFolded = true
+        let b = layout("B", hidden: twoPanels)
+        let (library, added) = makeLibrary([aFolded, b], lastPreset: .listRight)
+        let idA = added[0].id, idB = added[1].id
+        let store = makeStore(defaults, library: library, select: idA)
+        defer { store.closeDown() }
+        XCTAssertFalse(store.sidebarVisible)
+        XCTAssertEqual(store.settings.graphFolded, true)
+        let savedA = try XCTUnwrap(store.settings.layoutLibrary.layout(idA))
+
+        // Selecting a preset first records it as the fallback.
+        store.selectPresetLayout(.listTop)
+        XCTAssertEqual(store.settings.layoutLibrary.lastPreset, .listTop)
+        store.selectCustomLayout(idA)
+        XCTAssertEqual(store.settings.layoutLibrary.lastPreset, .listTop)
+
+        // An inactive card's deletion changes nothing on screen and keeps the active card.
+        store.deleteCustomLayout(idB)
+        XCTAssertEqual(store.settings.layoutLibrary.activeID, idA)
+        XCTAssertNil(store.settings.layoutLibrary.layout(idB))
+        XCTAssertTrue(store.layoutFlow.hasDeletedNotice)
+        XCTAssertEqual(store.layoutFlow.deleted.map(\.removed.layout.name), ["B"])
+        XCTAssertNotNil(store.layoutFlow.deletionTimer)
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(idB), nil)
+
+        // Deleting the active card switches to the last preset chosen and its visibility.
+        store.deleteCustomLayout(idA)
+        XCTAssertNil(store.settings.layoutLibrary.activeID)
+        XCTAssertEqual(store.settings.layout, .listTop, "the last chosen preset takes over")
+        XCTAssertTrue(store.sidebarVisible, "the built-in hidden set is used, not A's")
+        XCTAssertFalse(store.settings.graphFolded)
+        XCTAssertEqual(store.layoutFlow.deleted.map(\.removed.layout.name), ["B", "A"])
+        XCTAssertEqual(reloaded(defaults).layout, .listTop)
+
+        // Undo restores A (the most recent) at its old place and reactivates it because nothing else was selected.
+        store.undoDeleteCustomLayout()
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.map(\.name), ["A"])
+        XCTAssertEqual(store.settings.layoutLibrary.activeID, idA)
+        XCTAssertEqual(store.settings.layoutLibrary.layout(idA), savedA, "name, plan, sizes, hidden and fold come back")
+        XCTAssertFalse(store.sidebarVisible)
+        XCTAssertEqual(store.settings.graphFolded, true)
+        XCTAssertEqual(store.layoutFlow.deleted.map(\.removed.layout.name), ["B"])
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(idA), savedA)
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.activeID, idA)
+        XCTAssertNotNil(store.layoutFlow.deletionTimer, "the rest of the stack gets a fresh notice")
+
+        // Undoing B while A stays active restores B without making it active; the stack is empty.
+        store.undoDeleteCustomLayout()
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.map(\.name), ["A", "B"])
+        XCTAssertEqual(store.settings.layoutLibrary.activeID, idA)
+        XCTAssertFalse(store.layoutFlow.hasDeletedNotice)
+        XCTAssertNil(store.layoutFlow.deletionTimer)
+
+        // If something else is selected before the undo, the card comes back at its place but stays inactive.
+        store.deleteCustomLayout(idA)
+        XCTAssertEqual(store.settings.layout, .listTop)
+        store.selectPresetLayout(.standard)
+        XCTAssertEqual(store.settings.layout, .standard)
+        store.undoDeleteCustomLayout()
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.map(\.name), ["A", "B"])
+        XCTAssertNil(store.settings.layoutLibrary.activeID)
+        XCTAssertEqual(store.settings.layout, .standard, "the current workspace stays")
+        XCTAssertTrue(store.sidebarVisible)
+        XCTAssertEqual(store.settings.layoutLibrary.layout(idA), savedA)
+        XCTAssertEqual(reloaded(defaults).layoutLibrary.layout(idA), savedA)
+
+        // Deleting an inactive card and undoing it restores its old index in the middle.
+        store.deleteCustomLayout(idB)
+        store.undoDeleteCustomLayout()
+        XCTAssertEqual(store.settings.layoutLibrary.layouts.map(\.name), ["A", "B"])
+        XCTAssertNil(store.layoutFlow.deletionTimer)
+    }
+
+    /// With no built-in plan chosen yet, deleting the active card falls back to Terminal Right. The notice pauses
+    /// while the pointer or keyboard is over it and can be dismissed.
+    func testDeletingActiveWithoutPresetFallsBackToTerminalRightAndNoticePauses() throws {
+        let defaults = ownDefaults()
+        let source = layout("Solo")
+        let (library, added) = makeLibrary([source], active: nil, lastPreset: nil)
+        let id = added[0].id
+        // A card that is already active when the app launches has no last preset recorded.
+        var savedLibrary = library
+        savedLibrary.activeID = id
+        defaults.set(try JSONEncoder().encode(savedLibrary), forKey: "layoutLibrary")
+        let settings = Settings(defaults: defaults)
+        let store = AppStore(settings: settings)
+        store.setLayoutBounds(bounds)
+        defer { store.closeDown() }
+        XCTAssertEqual(store.activeCustomLayout?.id, id)
+        XCTAssertNil(store.settings.layoutLibrary.lastPreset)
+
+        store.deleteCustomLayout(id)
+        XCTAssertEqual(store.settings.layout, .terminalRight)
+        XCTAssertNil(store.settings.layoutLibrary.activeID)
+        XCTAssertTrue(store.layoutFlow.hasDeletedNotice)
+        XCTAssertNotNil(store.layoutFlow.deletionTimer)
+        XCTAssertFalse(store.layoutFlow.deletionPaused)
+
+        store.pauseDeletionNotice()
+        XCTAssertTrue(store.layoutFlow.deletionPaused)
+        XCTAssertNil(store.layoutFlow.deletionTimer, "the timer is held while the notice is hovered or focused")
+        store.resumeDeletionNotice()
+        XCTAssertFalse(store.layoutFlow.deletionPaused)
+        XCTAssertNotNil(store.layoutFlow.deletionTimer)
+        store.dismissDeletionNotice()
+        XCTAssertFalse(store.layoutFlow.hasDeletedNotice)
+        XCTAssertNil(store.layoutFlow.deletionTimer)
+        XCTAssertTrue(store.settings.layoutLibrary.layouts.isEmpty)
+        XCTAssertEqual(reloaded(defaults).layout, .terminalRight)
     }
 
     /// Leaving while an edit draft or a divider drag is unfinished must save only the last confirmed layout: the

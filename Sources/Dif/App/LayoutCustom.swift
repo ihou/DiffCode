@@ -904,6 +904,123 @@ extension AppStore {
         if !state.isEdit { releaseReadingAnchor(after: 0.6) }
     }
 
+    // MARK: - Rename, copy, delete
+
+    func askRenameCustomLayout(_ id: String) {
+        guard let layout = settings.layoutLibrary.layout(id) else { return }
+        var request = DialogRequest(
+            style: .info, symbol: "square.grid.2x2",
+            title: L("Rename Layout", "重命名布局"),
+            message: L("Give this layout a name you can recognise.", "为这份布局取一个便于辨认的名称。"),
+            confirmTitle: L("Save", "保存"))
+        request.input = .init(placeholder: L("Layout name", "布局名称"), text: layout.name,
+                              selection: NSRange(location: 0, length: (layout.name as NSString).length),
+                              problem: { [weak self] text in
+            guard let self else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return L("Please enter a name.", "请输入名称。") }
+            if trimmed.count > WindowLayout.LayoutLibrary.nameLimit {
+                return L("At most 24 characters.", "最多 24 个字符。")
+            }
+            if !self.settings.layoutLibrary.nameIsAvailable(trimmed, excluding: id) {
+                return L("Another layout has that name.", "已有同名布局。")
+            }
+            return nil
+        })
+        request.onSubmit = { [weak self] text in _ = self?.renameCustomLayout(id, to: text) }
+        ask(request)
+    }
+
+    @discardableResult
+    func renameCustomLayout(_ id: String, to name: String) -> Bool {
+        guard !isEditingLayout else { return false }
+        var library = settings.layoutLibrary
+        guard library.rename(id, to: name) else { return false }
+        settings.layoutLibrary = library
+        settings.save()
+        return true
+    }
+
+    func askCopyCustomLayout(_ id: String) {
+        guard let layout = settings.layoutLibrary.layout(id) else { return }
+        let suffix = L(" copy", " 副本")
+        let base = layout.name + suffix
+        let suggestion = settings.layoutLibrary.uniqueName(base)
+        var request = DialogRequest(
+            style: .info, symbol: "plus.square.on.square",
+            title: L("Duplicate Layout", "复制布局"),
+            message: L("Give the copy a name. It keeps this layout's arrangement, sizes and visibility.",
+                       "为这份布局取一个便于辨认的名称。副本会保留它的排列、尺寸和显隐。"),
+            confirmTitle: L("Create Copy", "创建副本"))
+        request.input = .init(placeholder: L("Layout name", "布局名称"), text: suggestion,
+                              selection: NSRange(location: 0, length: (suggestion as NSString).length),
+                              problem: { [weak self] text in
+            guard let self else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return L("Please enter a name.", "请输入名称。") }
+            if trimmed.count > WindowLayout.LayoutLibrary.nameLimit {
+                return L("At most 24 characters.", "最多 24 个字符。")
+            }
+            if !self.settings.layoutLibrary.nameIsAvailable(trimmed) {
+                return L("Another layout has that name.", "已有同名布局。")
+            }
+            return nil
+        })
+        request.onSubmit = { [weak self] text in _ = self?.copyCustomLayout(id, named: text) }
+        ask(request)
+    }
+
+    @discardableResult
+    func copyCustomLayout(_ id: String, named name: String) -> Bool {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return false }
+        var library = settings.layoutLibrary
+        guard let made = library.copy(id, named: name) else { return false }
+        layoutFlow.selectionVersion += 1
+        let anchor = captureReadingAnchor()
+        armReadingAnchor(anchor)
+        if library.activeID == nil { library.lastPreset = settings.layout }
+        library.activeID = made.id
+        animateLayoutSettle {
+            settings.layoutLibrary = library
+            settings.graphFolded = made.graphFolded
+            applyLayoutHidden(made.hidden)
+        }
+        syncVisibilityFields(hidden: made.hidden)
+        settings.save()
+        return true
+    }
+
+    /// Deletes a card at once, with no confirmation; deleting the layout in use switches back to the last built-in
+    /// plan (Terminal Right when none was picked yet). The bottom notice can put it back.
+    func deleteCustomLayout(_ id: String) {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        var library = settings.layoutLibrary
+        guard let removed = library.remove(id) else { return }
+        let recordVersion: Int
+        if removed.wasActive {
+            let fallback = library.lastPreset ?? .terminalRight
+            layoutFlow.selectionVersion += 1
+            recordVersion = layoutFlow.selectionVersion
+            let anchor = captureReadingAnchor()
+            armReadingAnchor(anchor)
+            let hidden = settings.presetHiddenRegions
+            animateLayoutSettle {
+                library.selectPreset(fallback)
+                settings.layout = fallback
+                settings.layoutLibrary = library
+                settings.graphFolded = settings.presetGraphFolded
+                applyLayoutHidden(hidden)
+            }
+            syncVisibilityFields(hidden: hidden)
+        } else {
+            recordVersion = layoutFlow.selectionVersion
+            settings.layoutLibrary = library
+        }
+        settings.save()
+        layoutFlow.deleted.append(LayoutDeletedRecord(removed: removed, selectionVersion: recordVersion))
+        restartDeletionNotice(seconds: 8)
+    }
+
     /// The app or its window is going away: unfinished drags and edit drafts are dropped, a live divider resize is
     /// put back, and the preferences keep only the saved layout. Called before the settings are written on quit.
     func discardLayoutTransients() {
@@ -942,6 +1059,81 @@ extension AppStore {
                 terminals.isVisible = !style.hidden.contains(.terminal)
             }
             applyingLayout = false
+        }
+    }
+
+    // MARK: Deletion notice
+
+    private func restartDeletionNotice(seconds: TimeInterval) {
+        layoutFlow.deletionTimer?.cancel()
+        layoutFlow.deletionPaused = false
+        layoutFlow.deletionRemaining = seconds
+        layoutFlow.deletionStarted = Date()
+        let work = DispatchWorkItem { [weak self] in self?.expireDeletedLayouts() }
+        layoutFlow.deletionTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    func pauseDeletionNotice() {
+        guard !layoutFlow.deleted.isEmpty, !layoutFlow.deletionPaused else { return }
+        layoutFlow.deletionTimer?.cancel()
+        layoutFlow.deletionTimer = nil
+        let elapsed = Date().timeIntervalSince(layoutFlow.deletionStarted)
+        layoutFlow.deletionRemaining = max(0, layoutFlow.deletionRemaining - elapsed)
+        layoutFlow.deletionPaused = true
+    }
+
+    func resumeDeletionNotice() {
+        guard !layoutFlow.deleted.isEmpty, layoutFlow.deletionPaused else { return }
+        layoutFlow.deletionPaused = false
+        layoutFlow.deletionStarted = Date()
+        let seconds = max(0.05, layoutFlow.deletionRemaining)
+        let work = DispatchWorkItem { [weak self] in self?.expireDeletedLayouts() }
+        layoutFlow.deletionTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func expireDeletedLayouts() {
+        guard !layoutFlow.deletionPaused, !layoutFlow.deleted.isEmpty else { return }
+        layoutFlow.deleted.removeAll()
+        layoutFlow.deletionTimer = nil
+    }
+
+    func dismissDeletionNotice() {
+        layoutFlow.deletionTimer?.cancel()
+        layoutFlow.deletionTimer = nil
+        layoutFlow.deletionPaused = false
+        layoutFlow.deleted.removeAll()
+    }
+
+    /// Puts the most recently deleted card back in its old place. If it was the layout in use and nothing else was
+    /// selected or edited since, the window returns to it too; otherwise the current layout stays.
+    func undoDeleteCustomLayout() {
+        guard !isEditingLayout, layoutFlow.drag == nil, layoutFlow.dividerDrag == nil else { return }
+        guard let record = layoutFlow.deleted.popLast() else { return }
+        layoutFlow.deletionTimer?.cancel()
+        layoutFlow.deletionTimer = nil
+        layoutFlow.deletionPaused = false
+        var library = settings.layoutLibrary
+        let restored = library.restore(record.removed)
+        let shouldActivate = record.removed.wasActive && record.selectionVersion == layoutFlow.selectionVersion
+        if shouldActivate {
+            layoutFlow.selectionVersion += 1
+            let anchor = captureReadingAnchor()
+            armReadingAnchor(anchor)
+            animateLayoutSettle {
+                library.activeID = restored.id
+                settings.layoutLibrary = library
+                settings.graphFolded = restored.graphFolded
+                applyLayoutHidden(restored.hidden)
+            }
+            syncVisibilityFields(hidden: restored.hidden)
+        } else {
+            settings.layoutLibrary = library
+        }
+        settings.save()
+        if !layoutFlow.deleted.isEmpty {
+            restartDeletionNotice(seconds: 8)
         }
     }
 }

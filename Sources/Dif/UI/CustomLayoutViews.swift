@@ -552,3 +552,79 @@ private struct LayoutPanelsPopover: View {
         .opacity(availability.available ? 1 : 0.7)
     }
 }
+
+// MARK: - Deleted layout notice
+
+/// The bottom notice after a deletion: eight seconds to take it back, paused while the pointer rests on it or the
+/// keyboard's focus is inside it. Deleting again stacks another card to restore, latest first.
+struct LayoutDeletionNotice: View {
+    @Environment(AppStore.self) private var store
+    @State private var hovering = false
+    @FocusState private var undoFocused: Bool
+
+    var body: some View {
+        if let record = store.layoutFlow.deleted.last {
+            let name = record.removed.layout.name
+            HStack(spacing: 10) {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                Text(L("Deleted “\(name)”", "已删除“\(name)”"))
+                    .font(.ui(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                Button {
+                    store.undoDeleteCustomLayout()
+                } label: {
+                    Text(L("Undo", "撤销"))
+                        .font(.ui(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 4)
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focused($undoFocused)
+                .help(L("Restore “\(name)”", "恢复“\(name)”"))
+                Button {
+                    store.dismissDeletionNotice()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("Dismiss", "关闭提示"))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .background(
+                Capsule()
+                    .fill(Color.difElevated)
+                    .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
+            )
+            .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
+            .onHover { inside in
+                hovering = inside
+                updatePause()
+            }
+            .onChange(of: undoFocused) { _, _ in updatePause() }
+            .onChange(of: store.layoutFlow.deleted.count) { _, _ in
+                if hovering || undoFocused {
+                    store.pauseDeletionNotice()
+                }
+            }
+            .padding(.bottom, 68)
+        }
+    }
+
+    private func updatePause() {
+        if hovering || undoFocused {
+            store.pauseDeletionNotice()
+        } else {
+            store.resumeDeletionNotice()
+        }
+    }
+}
