@@ -475,11 +475,14 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
         tail -= reason_w;
     }
 
-    let room = (end - x - tail).max(t.s(40.0));
+    // Under the window's own buttons in a narrow window there may be none: the name goes rather than lie over a button.
+    let room = (end - x - tail).max(0.0);
     let name_w = ui.text_width(&name, name_font).ceil().min(room);
     let label_start = x;
-    ui.label_with(Rect::new(x, rect.y, name_w + 1.0, rect.h), &name, name_font, t.status(request.kind), Align::Left, Overflow::EllipsisMiddle);
-    x += name_w + t.s(6.0);
+    if name_w >= t.s(20.0) {
+        ui.label_with(Rect::new(x, rect.y, name_w + 1.0, rect.h), &name, name_font, t.status(request.kind), Align::Left, Overflow::EllipsisMiddle);
+        x += name_w + t.s(6.0);
+    }
     let mut rest = room - name_w - t.s(6.0);
     // The file as a commit has it (#119): "Cart.kt @ c90b9f8".
     let revision = match &request.source {
@@ -1518,6 +1521,28 @@ mod tests {
 
         fn text(&self) -> String {
             self.app.viewer.document().unwrap().right.lines().join("\n")
+        }
+    }
+
+    /// A narrow viewer under the window's own buttons, as in a single row: the file's name takes only what the buttons
+    /// leave, and all of the layout button can be clicked.
+    #[test]
+    fn the_files_name_leaves_the_buttons_alone() {
+        let Some(mut w) = window(&[("a-rather-long-name.txt", "one\n".into(), "two\n".into())]) else { return };
+        w.pick("a-rather-long-name.txt");
+        w.app.settings.layout = crate::layout::Preset::Horizontal;
+        w.app.caption_width = 138.0;
+        assert!(w.app.is_top_right(Region::Viewer));
+        for (width, named) in [(230.0, false), (253.0, false), (300.0, true), (600.0, true)] {
+            let header = Rect::new(100.0, 0.0, width, 38.0);
+            let theme = Theme::new(builtin("default").unwrap(), false, 13.0, 13.0);
+            let mut painter = NoPainter;
+            let mut ui = Ui::begin(&mut w.state, &mut painter, &FakeBackend, &theme, None, ROOM);
+            viewer_header(&mut w.app, &mut ui, Some(1), header, None);
+            ui.finish();
+            let count = |id: Id| (0..ROOM.w as i32).filter(|x| w.state.hit_at(Point::new(*x as f32, 19.0)) == Some(id)).count();
+            assert!(count(Id::new("layout-plans")) >= 25, "{width}: {}", count(Id::new("layout-plans")));
+            assert_eq!(count(Id::new("viewer-path")) > 20, named, "{width}");
         }
     }
 

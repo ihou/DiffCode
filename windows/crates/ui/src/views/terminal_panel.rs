@@ -91,7 +91,7 @@ pub fn terminal_panel(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, r
     if !top_header {
         let b = t.s(22.0);
         let y = right.y + ((header_h(ui) - b) / 2.0).round();
-        buttons(app, ui, right.right() - t.s(6.0), y, column, maximized);
+        buttons(app, ui, right.x, right.right() - t.s(6.0), y, column, maximized);
     }
 }
 
@@ -134,15 +134,15 @@ fn panes(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, rect: Rect, ac
 }
 
 /// New Tab, Maximize and Hide, ending at `right`; returns where they begin.
-fn buttons(app: &mut App, ui: &mut Ui, right: f32, y: f32, column: bool, maximized: bool) -> f32 {
+fn buttons(app: &mut App, ui: &mut Ui, left: f32, right: f32, y: f32, column: bool, maximized: bool) -> f32 {
     let t = ui.theme;
     let b = t.s(22.0);
     let gap = t.s(2.0);
     let hide = Rect::new(right - b, y, b, b);
     let maximize = hide.offset(-(b + gap), 0.0);
     let add = maximize.offset(-(b + gap), 0.0);
-    let add_r = icon_button(ui, Id::new("terminal-new"), add, Icon::Add, &app.tip(l("New Terminal Tab", "新建终端标签"), "term.new"), true, false);
-    if add_r.clicked {
+    let fits = |r: Rect| r.x >= left;
+    if fits(add) && icon_button(ui, Id::new("terminal-new"), add, Icon::Add, &app.tip(l("New Terminal Tab", "新建终端标签"), "term.new"), true, false).clicked {
         if maximized {
             // Maximized, the tab may go to the project of the tab on screen, or to the home folder.
             add_menu(app, Point::new(add.x, add.bottom() + t.s(2.0)));
@@ -155,14 +155,14 @@ fn buttons(app: &mut App, ui: &mut Ui, right: f32, y: f32, column: bool, maximiz
     } else {
         (Icon::ArrowMaximize, app.tip(l("Maximize Terminal", "最大化终端"), "term.maximize"))
     };
-    if icon_button(ui, Id::new("terminal-maximize"), maximize, icon, &tip, true, false).clicked {
+    if fits(maximize) && icon_button(ui, Id::new("terminal-maximize"), maximize, icon, &tip, true, false).clicked {
         app.toggle_maximized_terminal();
     }
     let icon = if column && !maximized { Icon::ChevronRight } else { Icon::ChevronDown };
-    if icon_button(ui, Id::new("terminal-hide"), hide, icon, &app.tip(l("Hide Terminal", "隐藏终端"), "view.terminal"), true, false).clicked {
+    if fits(hide) && icon_button(ui, Id::new("terminal-hide"), hide, icon, &app.tip(l("Hide Terminal", "隐藏终端"), "view.terminal"), true, false).clicked {
         app.hide_terminals();
     }
-    add.x
+    [add, maximize, hide].into_iter().find(|r| fits(*r)).map_or(right, |r| r.x)
 }
 
 /// ＋ in the maximized panel: a tab in the project of the tab on screen, or in the home folder.
@@ -202,7 +202,7 @@ fn panel_header(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, header:
         ui.vline(right, cy - t.s(7.0), t.s(14.0), t.hairline);
         right -= t.s(6.0);
     }
-    let start = buttons(app, ui, right, cy - t.s(11.0), column, maximized);
+    let start = buttons(app, ui, header.x + t.s(6.0), right, cy - t.s(11.0), column, maximized);
     if start - left < title_w + t.s(8.0) {
         return;
     }
@@ -1235,6 +1235,31 @@ mod tests {
         fn row(&mut self) -> f32 {
             let area = self.frame(None).unwrap();
             ((area.y - BODY.y) / area.h).floor()
+        }
+    }
+
+    /// A narrow column under the window's own buttons, as in a single row: what does not fit is left out, and nothing
+    /// lies over the part beside it.
+    #[test]
+    fn a_narrow_headers_buttons_stay_inside_it() {
+        let mut pane = Pane::new();
+        pane.app.settings.layout = crate::layout::Preset::Horizontal;
+        pane.app.settings.terminal_visible = true;
+        pane.app.caption_width = 138.0;
+        assert!(pane.app.is_top_right(crate::layout::Region::Terminal));
+        for (width, shown) in [(140.0, 0), (180.0, 1), (200.0, 2), (230.0, 3), (400.0, 3)] {
+            let header = Rect::new(300.0, 0.0, width, 38.0);
+            let theme = crate::theme::Theme::new(crate::theme_file::builtin("default").unwrap(), false, 13.0, 13.0);
+            let mut painter = crate::markdown::export::NoPainter;
+            let backend = crate::markdown::layout::tests::FakeBackend;
+            let mut ui = Ui::begin(&mut pane.state, &mut painter, &backend, &theme, None, crate::geom::Size::new(800.0, 400.0));
+            panel_header(&mut pane.app, &mut ui, &mut crate::platform::desk::Desk::default(), header, true, false);
+            ui.finish();
+            let buttons = ["terminal-new", "terminal-maximize", "terminal-hide"].map(Id::new);
+            let at: Vec<(f32, Id)> = (0..800).filter_map(|x| Some((x as f32, pane.state.hit_at(Point::new(x as f32, 19.0))?))).collect();
+            let found = buttons.iter().filter(|id| at.iter().any(|(_, hit)| hit == *id)).count();
+            assert_eq!(found, shown, "{width}");
+            assert!(at.iter().all(|(x, id)| !buttons.contains(id) || (header.x..header.right() - 138.0).contains(x)), "{width}");
         }
     }
 
