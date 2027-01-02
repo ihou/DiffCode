@@ -227,6 +227,15 @@ struct WindowOverlays: View {
             .allowsHitTesting(store.toastAction != nil)
             .zIndex(20)
         }
+
+        if store.layoutFlow.hasDeletedNotice {
+            VStack {
+                Spacer()
+                LayoutDeletionNotice()
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(19)
+        }
     }
 }
 
