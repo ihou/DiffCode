@@ -4,9 +4,10 @@ import Foundation
 /// Where each part of the window goes (#43): the sidebar, the list (Changes or Log), the viewer, the terminals, and the
 /// Git graph once it is docked (#165).
 ///
-/// A window is laid out by one of six plans, each a small tree of splits side by side or one above another, with a
+/// A window is laid out by one of seven plans, each a small tree of splits side by side or one above another, with a
 /// part of the window at every leaf. Any part may be hidden: it leaves the tree, and a split left with one child gives
-/// it all its room. One function places the parts that show, and the lines between them that resize them.
+/// it all its room. One function places the parts that show, and the lines between them that resize them. The
+/// horizontal plan (#233) is a single row whose columns remember their own widths and share a squeeze between them.
 ///
 /// The Windows and Linux app does the same in `layout.rs`, checked against the same `Tests/Layout/cases.txt`.
 enum WindowLayout {
@@ -62,6 +63,13 @@ enum WindowLayout {
         case columnWidth
         /// The docked Git graph (#165). Less than its header folds it to that.
         case graphHeight
+        /// The columns of the horizontal plan (#233). Kept apart from the other plans' lengths, so dragging a line
+        /// there never changes another plan, and no column has a fixed upper limit there.
+        case horizontalSidebarWidth
+        /// The Git graph as a column, left of Changes, in the horizontal plan (#233).
+        case graphWidth
+        case horizontalListWidth
+        case horizontalTerminalWidth
 
         /// The least and the most it may be, whatever room the window has.
         var range: (lower: Double, upper: Double) {
@@ -72,6 +80,10 @@ enum WindowLayout {
             case .terminalWidth: (200, .infinity)
             case .sidebarHeight: (140, .infinity)
             case .graphHeight: (0, .infinity)
+            case .horizontalSidebarWidth: (200, .infinity)
+            case .graphWidth: (280, .infinity)
+            case .horizontalListWidth: (236, .infinity)
+            case .horizontalTerminalWidth: (200, .infinity)
             }
         }
 
@@ -90,6 +102,10 @@ enum WindowLayout {
             case .terminalWidth: 460
             case .sidebarHeight: 320
             case .graphHeight: 300
+            case .horizontalSidebarWidth: 240
+            case .graphWidth: 656
+            case .horizontalListWidth: 300
+            case .horizontalTerminalWidth: 460
             }
         }
     }
@@ -107,7 +123,7 @@ enum WindowLayout {
         static func == (a: Sizes, b: Sizes) -> Bool { SizeKey.allCases.allSatisfy { a[$0] == b[$0] } }
     }
 
-    /// One of the six ways the window is laid out, picked from little floor plans.
+    /// One of the seven ways the window is laid out, picked from little floor plans.
     enum Preset: String, CaseIterable, Sendable {
         /// The sidebar, the list, and the viewer with the terminals under it: the layout before there was a choice.
         case standard
@@ -121,12 +137,14 @@ enum WindowLayout {
         case listTop
         /// The sidebar over the list in one column, for small screens.
         case compact
+        /// The sidebar, the Git graph, the list, the viewer and the terminals in one row, each the full height (#233).
+        case horizontal
 
         /// The list lies across the window, wide and low: its commit box and a commit's details go to its right.
         var listAcross: Bool { self == .listTop }
 
         /// The terminals stand in a column, narrow and tall: side by side they would be too narrow, so they stack.
-        var terminalColumn: Bool { self == .terminalRight }
+        var terminalColumn: Bool { self == .terminalRight || self == .horizontal }
 
         fileprivate var plan: Node {
             let sidebar = Child(.leaf(.sidebar), .length(.sidebarWidth))
@@ -154,6 +172,13 @@ enum WindowLayout {
                 return .split(.row, [Child(.split(.column, [Child(.leaf(.sidebar), .length(.sidebarHeight)),
                                                             Child(.leaf(.list), .flex)]), .length(.columnWidth)),
                                      underGraph([viewerOverTerminal])])
+            case .horizontal:
+                // Laid out by `placeHorizontal` (#233), which also lets a line push its neighbours in turn.
+                return .split(.row, [Child(.leaf(.sidebar), .length(.horizontalSidebarWidth)),
+                                     Child(.leaf(.graph), .length(.graphWidth)),
+                                     Child(.leaf(.list), .length(.horizontalListWidth)),
+                                     viewer,
+                                     Child(.leaf(.terminal), .length(.horizontalTerminalWidth))])
             }
         }
     }
@@ -240,8 +265,189 @@ enum WindowLayout {
     /// - Parameter header: how tall the viewer's header is, with the line under it: the least the viewer is given.
     static func solve(_ preset: Preset, shown: Set<Region>, in bounds: CGRect, sizes: Sizes, header: Double = viewerHeader) -> Solution {
         var solution = Solution(bounds: bounds)
-        place(preset.plan, in: bounds, shown: shown, sizes: sizes, header: header, into: &solution)
+        if preset == .horizontal {
+            placeHorizontal(shown: shown, in: bounds, sizes: sizes, header: header, into: &solution)
+        } else {
+            place(preset.plan, in: bounds, shown: shown, sizes: sizes, header: header, into: &solution)
+        }
         return solution
+    }
+
+    // MARK: - Horizontal plan (#233)
+
+    /// The columns of the horizontal plan, left to right, before the hidden ones leave.
+    static let horizontalOrder: [Region] = [.sidebar, .graph, .list, .viewer, .terminal]
+
+    /// The length column `region` keeps in the horizontal plan. The viewer has none: it takes what is left.
+    static func horizontalKey(for region: Region) -> SizeKey? {
+        switch region {
+        case .sidebar: .horizontalSidebarWidth
+        case .graph: .graphWidth
+        case .list: .horizontalListWidth
+        case .viewer: nil
+        case .terminal: .horizontalTerminalWidth
+        }
+    }
+
+    /// The columns that show, their widths, their normal leasts and which one is flexible: the viewer, or the rightmost
+    /// one that shows when the viewer is hidden. Below the sum of the leasts, the columns share the room in proportion
+    /// to their leasts and the plan is `narrow`: dragging a line is disabled and no width is written to the preferences.
+    private static func horizontalLayout(shown: Set<Region>, width: Double, sizes: Sizes, header: Double)
+        -> (visible: [Region], widths: [Double], minima: [Double], flex: Int, narrow: Bool) {
+        let visible = horizontalOrder.filter { shown.contains($0) }
+        guard !visible.isEmpty else { return ([], [], [], 0, false) }
+        let count = visible.count
+        let space = max(0, width - Double(count - 1))
+        let minima = visible.map { $0.least(.row, header: header) }
+        let flex = visible.firstIndex(of: .viewer) ?? (count - 1)
+        let leastSum = minima.reduce(0, +)
+        if space < leastSum {
+            var widths = minima.map { max(0, ($0 * space / leastSum).rounded(.down)) }
+            let used = widths.reduce(0, +)
+            widths[flex] += space - used
+            return (visible, widths, minima, flex, true)
+        }
+        var wanted = [Double](repeating: 0, count: count)
+        var wantedSum = 0.0
+        var over = 0.0
+        for i in 0..<count where i != flex {
+            guard let key = horizontalKey(for: visible[i]) else { continue }
+            let length = max(minima[i], sizes[key].rounded())
+            wanted[i] = length
+            wantedSum += length
+            over += length - minima[i]
+        }
+        let room = space - leastSum
+        var widths = [Double](repeating: 0, count: count)
+        if over <= room {
+            for i in 0..<count where i != flex { widths[i] = wanted[i] }
+            widths[flex] = space - wantedSum
+        } else {
+            // Each column above its least gives up the same share of that excess, the remainder going to the flex.
+            var used = 0.0
+            for i in 0..<count where i != flex {
+                let length = minima[i] + ((wanted[i] - minima[i]) * room / over).rounded(.down)
+                widths[i] = length
+                used += length
+            }
+            widths[flex] = space - used
+        }
+        return (visible, widths, minima, flex, false)
+    }
+
+    private static func placeHorizontal(shown: Set<Region>, in bounds: CGRect, sizes: Sizes, header: Double,
+                                        into out: inout Solution) {
+        let bars = horizontalLayout(shown: shown, width: Double(bounds.width), sizes: sizes, header: header)
+        let count = bars.visible.count
+        guard count > 0 else { return }
+        var at = Double(bounds.minX)
+        for i in 0..<count {
+            let length = bars.widths[i]
+            let rect = CGRect(x: at, y: Double(bounds.minY), width: length, height: Double(bounds.height))
+            out.rects.append((bars.visible[i], rect))
+            at += length
+            guard i + 1 < count else { continue }
+            let owner = i < bars.flex ? i : i + 1
+            let key = horizontalKey(for: bars.visible[owner])!
+            var least = bars.minima[owner]
+            var most = bars.widths[owner]
+            if bars.narrow {
+                least = most
+            } else {
+                // A line may move until every column on the side it pushes from is down to its least.
+                var capacity = 0.0
+                if i < bars.flex {
+                    for j in (i + 1)..<count { capacity += max(0, bars.widths[j] - bars.minima[j]) }
+                } else {
+                    for j in 0...i { capacity += max(0, bars.widths[j] - bars.minima[j]) }
+                }
+                most += capacity
+            }
+            let line = CGRect(x: at, y: Double(bounds.minY), width: 1, height: Double(bounds.height))
+            out.dividers.append(Divider(key: key, line: line, axis: .row, sign: i < bars.flex ? 1 : -1,
+                                        length: bars.widths[owner], least: least, most: most))
+            at += 1
+        }
+    }
+
+    /// The widths the horizontal plan is showing, under the keys that store them. The flexible column's displayed
+    /// width is left to the solver, which recomputes it as the remainder.
+    static func horizontalSnapshot(_ solution: Solution, base: Sizes) -> Sizes {
+        var snapshot = base
+        let visible = horizontalOrder.filter { solution.rect($0) != nil }
+        guard !visible.isEmpty else { return snapshot }
+        let flex = visible.firstIndex(of: .viewer) ?? (visible.count - 1)
+        for (i, region) in visible.enumerated() where i != flex {
+            guard let key = horizontalKey(for: region), let rect = solution.rect(region) else { continue }
+            snapshot[key] = Double(rect.width)
+        }
+        return snapshot
+    }
+
+    /// The keys a horizontal drag may change, from the sidebar across to the terminals.
+    static let horizontalKeys: [SizeKey] = [
+        .horizontalSidebarWidth, .graphWidth, .horizontalListWidth, .horizontalTerminalWidth
+    ]
+
+    /// The horizontal keys whose widths differ between the start of a drag and its result. Keeping only these leaves
+    /// columns that held a temporary squeeze (or are hidden, or are the flexible column) out of the preferences.
+    static func horizontalChanges(from start: Sizes, to result: Sizes) -> [SizeKey] {
+        horizontalKeys.filter { start[$0] != result[$0] }
+    }
+
+    /// Drags the line that carries `key` in the horizontal plan by `moved` pt from the widths in `start`, which were
+    /// taken when the drag began. The delta is measured from that start every time, so pulling back returns every
+    /// column exactly. The column next to the dragged line grows, and the columns on the other side give up room from
+    /// the nearest outward, each down to its least; if they all reach it the line stops at the start. Returns nil only
+    /// when the plan is narrow or the line is not in it, so crossing back into a side with no room left restores the
+    /// start instead of leaving the previous frame standing.
+    static func horizontalDrag(_ key: SizeKey, by moved: Double, shown: Set<Region>, in bounds: CGRect,
+                               from start: Sizes) -> Sizes? {
+        let bars = horizontalLayout(shown: shown, width: Double(bounds.width), sizes: start, header: viewerHeader)
+        let count = bars.visible.count
+        guard count > 1, !bars.narrow else { return nil }
+        let flex = bars.flex
+        guard let boundary = (0..<(count - 1)).first(where: { i in
+            let owner = i < flex ? i : i + 1
+            return horizontalKey(for: bars.visible[owner]) == key
+        }) else { return nil }
+        let delta = moved.rounded()
+        if delta == 0 { return start }
+        var widths = bars.widths
+        let minima = bars.minima
+        if delta > 0 {
+            var capacity = 0.0
+            for j in (boundary + 1)..<count { capacity += max(0, widths[j] - minima[j]) }
+            let step = min(delta, capacity)
+            guard step > 0 else { return start }
+            widths[boundary] += step
+            var left = step
+            for j in (boundary + 1)..<count {
+                let given = min(left, max(0, widths[j] - minima[j]))
+                widths[j] -= given
+                left -= given
+                if left <= 0 { break }
+            }
+        } else {
+            var capacity = 0.0
+            for j in 0...boundary { capacity += max(0, widths[j] - minima[j]) }
+            let step = min(-delta, capacity)
+            guard step > 0 else { return start }
+            widths[boundary + 1] += step
+            var left = step
+            for j in stride(from: boundary, through: 0, by: -1) {
+                let given = min(left, max(0, widths[j] - minima[j]))
+                widths[j] -= given
+                left -= given
+                if left <= 0 { break }
+            }
+        }
+        var result = start
+        for (i, region) in bars.visible.enumerated() where i != flex {
+            guard let key = horizontalKey(for: region) else { continue }
+            result[key] = widths[i]
+        }
+        return result
     }
 
     private static func visible(_ node: Node, _ shown: Set<Region>) -> Bool {

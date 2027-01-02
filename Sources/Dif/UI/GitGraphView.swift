@@ -125,7 +125,9 @@ struct GitGraphPanel: View {
                        help: maximized ? L("Restore", "还原") : L("Maximize", "最大化"), size: 11) {
                 store.toggleGitGraphMaximized()
             }
-            IconButton(symbol: "pin", help: L("Pin above Changes and the diff", "固定在「变更」和 diff 上方"), size: 11) { store.toggleGraph() }
+            IconButton(symbol: "pin", help: store.settings.layout == .horizontal
+                        ? L("Pin left of Changes", "固定在「变更」左侧")
+                        : L("Pin above Changes and the diff", "固定在「变更」和 diff 上方"), size: 11) { store.toggleGraph() }
             Rectangle().fill(Color.difHairline).frame(width: 1, height: UI.s(16)).padding(.horizontal, 4)
             if let project = store.currentProject, project.id == model.projectID {
                 // The buttons first: otherwise the row shares its width out evenly and cuts their titles short.
