@@ -399,6 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for store in stores { store.discardLayoutTransients() }
         mainStore.settings.save()
         for store in stores {
             store.stopClones()
@@ -749,6 +750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let store = folderWindows[index].store
         folderWindows.remove(at: index)
         closeAgreed.remove(ObjectIdentifier(window))
+        store.discardLayoutTransients()
         store.closeDown()
         window.delegate = nil
         // After the close has run its course: the interface goes, and with it what it holds of the store.

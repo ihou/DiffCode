@@ -240,7 +240,7 @@ struct ChangesList: View {
         // Read here, so that a tick changing draws the rows again: each works its own out when it comes on screen.
         let _ = (project.commitOverrides, project.excludedLines)
         let marks = project.marks, onlyMarked = project.showsOnlyMarked
-        let across = store.settings.layout.listAcross
+        let across = store.layoutListAcross
         GeometryReader { proxy in
         VStack(spacing: 0) {
             // Conflicts without an operation: a stash brought back, or a squashed merge.
@@ -1571,7 +1571,7 @@ struct LogPanel: View {
                 GeometryReader { proxy in
                     let room = proxy.size.height
                     let height = Self.detailHeight(chosen: store.settings.logDetailsHeight, room: room)
-                    if store.settings.layout.listAcross {
+                    if store.layoutListAcross {
                         // Across the window (#43): the commit's details beside the commits, as tall as they are.
                         let most = max(Self.leastDetailWidth, Double(proxy.size.width) - 320)
                         let width = min(most, max(Self.leastDetailWidth, store.settings.logDetailsWidth))
