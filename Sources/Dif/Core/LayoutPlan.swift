@@ -40,6 +40,25 @@ extension WindowLayout {
         }
     }
 
+    /// Which half of a target a dragged panel is offered: split by the target's two diagonals.
+    enum DockSide: String, CaseIterable, Sendable, Codable {
+        case top, bottom, left, right
+
+        var axis: Axis { self == .left || self == .right ? .row : .column }
+
+        /// The new panel goes before the target in their split.
+        var isBefore: Bool { self == .top || self == .left }
+    }
+
+    /// What a lifted panel remembers until it is dropped or put back.
+    struct Lift: Equatable, Sendable {
+        var region: Region
+        var width: Double
+        var height: Double
+        /// The axis of the split it came from, if it had one.
+        var axis: Axis?
+    }
+
     /// Which split of a custom tree a divider belongs to, and which child its length sizes.
     struct PlanDivider: Equatable, Sendable, Codable {
         /// The indices of the children from the root down to the split.
@@ -105,6 +124,36 @@ extension WindowLayout {
         // The viewer has no fixed default in the built-in plans; these are its usual comfortable lengths.
         case (.viewer, .row): 490
         case (.viewer, .column): 306
+        }
+    }
+
+    /// Which half of `rect` the pointer is over: the two diagonals divide it into four triangular regions, and the
+    /// nearer side wins. There is no central exchange zone.
+    static func dockSide(at point: CGPoint, in rect: CGRect) -> DockSide {
+        guard rect.width > 0, rect.height > 0 else { return .top }
+        let dx = Double(point.x - rect.midX) / Double(rect.width / 2)
+        let dy = Double(point.y - rect.midY) / Double(rect.height / 2)
+        if abs(dx) > abs(dy) { return dx < 0 ? .left : .right }
+        return dy < 0 ? .top : .bottom
+    }
+
+    /// The half of `rect` a side highlights, in layout points.
+    static func dockZone(_ rect: CGRect, side: DockSide) -> CGRect {
+        switch side {
+        case .top: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height / 2)
+        case .bottom: CGRect(x: rect.minX, y: rect.midY, width: rect.width, height: rect.height / 2)
+        case .left: CGRect(x: rect.minX, y: rect.minY, width: rect.width / 2, height: rect.height)
+        case .right: CGRect(x: rect.midX, y: rect.minY, width: rect.width / 2, height: rect.height)
+        }
+    }
+
+    /// A point inside the half of `rect` that `dockSide` reads as `side`.
+    static func sidePoint(in rect: CGRect, side: DockSide) -> CGPoint {
+        switch side {
+        case .top: CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.25)
+        case .bottom: CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.75)
+        case .left: CGPoint(x: rect.minX + rect.width * 0.25, y: rect.midY)
+        case .right: CGPoint(x: rect.minX + rect.width * 0.75, y: rect.midY)
         }
     }
 
@@ -410,6 +459,154 @@ extension WindowLayout {
 }
 
 extension WindowLayout.Plan {
+    // MARK: Lifting and dropping
+
+    /// The tree without `region` in it, and what the dropped panel needs to know to return to its old size.
+    func removing(_ region: WindowLayout.Region, shown: Set<WindowLayout.Region>, in bounds: CGRect,
+                  header: Double = WindowLayout.viewerHeader) -> (plan: WindowLayout.Plan?, lifted: WindowLayout.Lift?) {
+        let measured = WindowLayout.measure(self, shown: shown, in: bounds, header: header)
+        guard let path = WindowLayout.path(to: region, in: root), let rect = measured.solution.rect(region) else {
+            return (self, nil)
+        }
+        var parentAxis: WindowLayout.Axis?
+        if !path.isEmpty {
+            let parentPath = Array(path.dropLast())
+            let parent = parentPath.isEmpty ? root : WindowLayout.node(at: parentPath, in: root)
+            if let parent, case .split(let axis, _) = parent { parentAxis = axis }
+        }
+        let lifted = WindowLayout.Lift(region: region, width: Double(rect.width), height: Double(rect.height), axis: parentAxis)
+        guard let newRoot = WindowLayout.removeNode(root, region: region, path: [], measured: measured, shown: shown, header: header) else {
+            return (nil, lifted)
+        }
+        return (WindowLayout.Plan(root: newRoot), lifted)
+    }
+
+    /// The tree with the lifted panel put on `side` of `target`, or nil when a visible part would fall below its
+    /// least. Same-axis moves keep the panel's old width or height; cross-axis moves use its usual length.
+    func inserting(_ lifted: WindowLayout.Lift, onto target: WindowLayout.Region, side: WindowLayout.DockSide,
+                   shown: Set<WindowLayout.Region>, in bounds: CGRect,
+                   header: Double = WindowLayout.viewerHeader) -> WindowLayout.Plan? {
+        let measured = WindowLayout.measure(self, shown: shown, in: bounds, header: header)
+        guard let targetRect = measured.solution.rect(target), let targetPath = WindowLayout.path(to: target, in: root) else {
+            return nil
+        }
+        let axis = side.axis
+        let before = side.isBefore
+        let region = lifted.region
+        let want: Double
+        if let oldAxis = lifted.axis, oldAxis == axis {
+            want = axis == .row ? lifted.width : lifted.height
+        } else {
+            want = WindowLayout.preferredLength(of: region, along: axis)
+        }
+        let minNew = region.least(axis, header: header)
+        let parentPath = Array(targetPath.dropLast())
+        let parentNode: WindowLayout.Plan.Node? = targetPath.isEmpty ? nil
+            : (parentPath.isEmpty ? root : WindowLayout.node(at: parentPath, in: root))
+
+        if let targetChildIndex = targetPath.last, let parentNode,
+           case .split(let parentAxis, let children) = parentNode, parentAxis == axis,
+           let info = measured.split(at: parentPath) {
+            let vis = info.visible
+            let lens = info.lengths
+            let sumLens = lens.reduce(0, +)
+            let rooms = vis.enumerated().map { k, ci in
+                WindowLayout.planRoom(of: children[ci].node, length: lens[k], axis: axis, shown: shown, header: header)
+            }
+            let sumRooms = rooms.reduce(0, +)
+            // The new child brings a divider with it, taking one point from the split's room; the neighbours must
+            // give that point too as well as the length the new child is to have.
+            let removed = min(max(want, minNew) + 1, sumRooms)
+            let got = removed - 1
+            guard got >= minNew - 0.5 else { return nil }
+            var viewerPos = -1
+            if shown.contains(.viewer) {
+                for (k, ci) in vis.enumerated() where WindowLayout.containsViewer(children[ci].node) { viewerPos = k }
+            }
+            // The diff gives room first, down to its least; what it cannot give is shared by the neighbours in
+            // proportion to how much each can spare.
+            var taken = lens
+            var left = removed
+            if viewerPos >= 0 {
+                let fromViewer = min(rooms[viewerPos], left)
+                taken[viewerPos] -= fromViewer
+                left -= fromViewer
+            }
+            if left > 0.0001 {
+                let otherRooms = rooms.indices.reduce(0.0) { $1 == viewerPos ? $0 : $0 + rooms[$1] }
+                if otherRooms > 0 {
+                    let pay = min(left, otherRooms)
+                    for k in taken.indices where k != viewerPos {
+                        taken[k] = lens[k] - pay * rooms[k] / otherRooms
+                    }
+                }
+            }
+            let gotByRemoval = sumLens - taken.reduce(0, +) - 1
+            guard abs(gotByRemoval - got) < 0.01 else { return nil }
+
+            let newHasViewer = region == .viewer && shown.contains(.viewer)
+            var oldViewerHolder: Int?
+            if shown.contains(.viewer) {
+                for ci in vis where WindowLayout.containsViewer(children[ci].node) { oldViewerHolder = ci }
+            }
+            var newChildren = children
+            for (k, ci) in vis.enumerated() {
+                if ci == oldViewerHolder {
+                    newChildren[ci].size = .flex
+                } else if oldViewerHolder != nil || newHasViewer {
+                    newChildren[ci].size = .fixed(taken[k])
+                } else if case .flex = children[ci].size {
+                    newChildren[ci].size = .flex
+                } else {
+                    newChildren[ci].size = .fixed(taken[k])
+                }
+            }
+            let insertIndex = before ? targetChildIndex : targetChildIndex + 1
+            let newChild = WindowLayout.Plan.Child(.leaf(region), newHasViewer ? .flex : .fixed(got))
+            newChildren.insert(newChild, at: insertIndex)
+
+            let prefer: Int?
+            if newHasViewer {
+                prefer = insertIndex
+            } else if let holder = oldViewerHolder {
+                prefer = holder >= insertIndex ? holder + 1 : holder
+            } else if let oldFlex = children.firstIndex(where: { if case .flex = $0.size { true } else { false } }) {
+                prefer = oldFlex >= insertIndex ? oldFlex + 1 : oldFlex
+            } else {
+                prefer = insertIndex
+            }
+            WindowLayout.ensureOneFlex(&newChildren, axis: axis, prefer: prefer)
+            let newRoot = WindowLayout.replacingNode(at: parentPath, in: root, with: .split(axis, newChildren))
+            let candidate = WindowLayout.Plan(root: newRoot)
+            return WindowLayout.isValid(candidate, shown: shown, in: bounds, header: header) ? candidate : nil
+        }
+
+        // The target lies the other way: wrap it in a new split along the new panel's axis.
+        let targetLength = axis == .row ? Double(targetRect.width) : Double(targetRect.height)
+        let minTarget = target.least(axis, header: header)
+        let length = min(max(want, minNew), targetLength - 1 - minTarget)
+        guard length >= minNew - 0.5 else { return nil }
+        let rest = targetLength - 1 - length
+        let newHasViewer = region == .viewer && shown.contains(.viewer)
+        let targetHasViewer = target == .viewer && shown.contains(.viewer)
+        let newChild: WindowLayout.Plan.Child
+        let targetChild: WindowLayout.Plan.Child
+        if targetHasViewer {
+            newChild = WindowLayout.Plan.Child(.leaf(region), .fixed(length))
+            targetChild = WindowLayout.Plan.Child(.leaf(target), .flex)
+        } else if newHasViewer {
+            newChild = WindowLayout.Plan.Child(.leaf(region), .flex)
+            targetChild = WindowLayout.Plan.Child(.leaf(target), .fixed(rest))
+        } else {
+            newChild = WindowLayout.Plan.Child(.leaf(region), .fixed(length))
+            targetChild = WindowLayout.Plan.Child(.leaf(target), .flex)
+        }
+        let made = WindowLayout.Plan.Node.split(axis, before ? [newChild, targetChild] : [targetChild, newChild])
+        let newRoot = targetPath.isEmpty ? made : WindowLayout.replacingNode(at: targetPath, in: root, with: made)
+        let candidate = WindowLayout.Plan(root: newRoot)
+        return WindowLayout.isValid(candidate, shown: shown, in: bounds, header: header) ? candidate : nil
+    }
+
     // MARK: Writing the tree
 
     /// Sets the fixed length of `child` in the split at `path`, which is where a divider of this tree writes its drag.
@@ -463,6 +660,81 @@ extension WindowLayout.Plan {
 }
 
 fileprivate extension WindowLayout {
+    /// Removes `region` from the tree, giving its room to the subtree holding the diff, or to the neighbours in
+    /// proportion to their lengths when there is none.
+    static func removeNode(_ node: Plan.Node, region: Region, path: [Int], measured: PlanMeasurement,
+                           shown: Set<Region>, header: Double) -> Plan.Node? {
+        switch node {
+        case .leaf(let own):
+            return own == region ? nil : node
+        case .split(let axis, let children):
+            guard let ci = children.firstIndex(where: { planContains(region, in: $0.node) }) else { return node }
+            if case .leaf(let own) = children[ci].node, own == region {
+                return removeDirect(children, at: ci, axis: axis, path: path, measured: measured, shown: shown, header: header)
+            }
+            guard let updated = self.removeNode(children[ci].node, region: region, path: path + [ci],
+                                                measured: measured, shown: shown, header: header) else {
+                return removeDirect(children, at: ci, axis: axis, path: path, measured: measured, shown: shown, header: header)
+            }
+            var newChildren = children
+            newChildren[ci].node = updated
+            return .split(axis, newChildren)
+        }
+    }
+
+    static func removeDirect(_ children: [Plan.Child], at removed: Int, axis: Axis, path: [Int],
+                             measured: PlanMeasurement, shown: Set<Region>, header: Double) -> Plan.Node? {
+        let remaining = children.enumerated().filter { $0.offset != removed }.map(\.element)
+        if remaining.isEmpty { return nil }
+        if remaining.count == 1 { return remaining[0].node }
+        func newIndex(_ old: Int) -> Int { old < removed ? old : old - 1 }
+        var newChildren = remaining
+        let info = measured.split(at: path)
+        let oldVisible = info?.visible ?? children.indices.map { $0 }
+        let oldLengths = info?.lengths ?? Array(repeating: 0, count: oldVisible.count)
+        guard let jVis = oldVisible.firstIndex(of: removed) else {
+            ensureOneFlex(&newChildren, axis: axis, prefer: nil)
+            return .split(axis, newChildren)
+        }
+        var lens = oldLengths
+        let freed = (jVis < lens.count ? lens[jVis] : 0) + 1
+        if jVis < lens.count { lens.remove(at: jVis) }
+        var remainingVisible = oldVisible
+        remainingVisible.remove(at: jVis)
+        guard !remainingVisible.isEmpty else {
+            ensureOneFlex(&newChildren, axis: axis, prefer: nil)
+            return .split(axis, newChildren)
+        }
+        var flexPos = -1
+        if shown.contains(.viewer) {
+            for (k, oldCI) in remainingVisible.enumerated() where containsViewer(children[oldCI].node) { flexPos = k }
+        }
+        if flexPos >= 0 {
+            if flexPos < lens.count { lens[flexPos] += freed }
+        } else if jVis > 0 && jVis < lens.count {
+            let a = lens[jVis - 1], b = lens[jVis]
+            if a + b > 0 {
+                lens[jVis - 1] += freed * a / (a + b)
+                lens[jVis] += freed * b / (a + b)
+            } else {
+                lens[jVis - 1] += freed
+            }
+        } else if jVis > 0 {
+            if jVis - 1 < lens.count { lens[jVis - 1] += freed }
+        } else if !lens.isEmpty {
+            lens[0] += freed
+        }
+        let chosenVis = flexPos >= 0 ? flexPos : max(0, remainingVisible.count - 1)
+        let chosenOld = remainingVisible[chosenVis]
+        for (k, oldCI) in remainingVisible.enumerated() {
+            let ni = newIndex(oldCI)
+            guard ni < newChildren.count else { continue }
+            newChildren[ni].size = k == chosenVis ? .flex : .fixed(k < lens.count ? lens[k] : 0)
+        }
+        ensureOneFlex(&newChildren, axis: axis, prefer: newIndex(chosenOld))
+        return .split(axis, newChildren)
+    }
+
     static func settingFixedLength(_ node: Plan.Node, path: [Int], child: Int, length: Double) -> Plan.Node {
         guard case .split(let axis, var children) = node else { return node }
         guard let head = path.first else {
